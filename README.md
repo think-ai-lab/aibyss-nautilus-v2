@@ -15,8 +15,8 @@ Walking Skeleton Step 5 — 最小 HUD サーバ。
 # 依存インストール
 pnpm install
 
-# 環境変数
-cp .env.example .env   # 必要に応じて編集
+# 環境変数（ローカル Redis なら .env なしで起動可能。外部 Redis を使う場合のみ作成）
+cp .env.example .env   # 必要な場合のみ
 
 # 開発サーバ起動
 pnpm dev
@@ -65,6 +65,7 @@ src/server.ts
 |---|------|
 | G-1 | `stream_idx` は Event Envelope に含めない（C2 の専権事項） |
 | G-2 | `POST /events` への HTTP 呼び出し禁止。Redis Streams（XADD）のみ |
+| G-3 | `seq` を全体ソートキーに使わない。全体順序は C2 の `stream_idx` による |
 | G-4 | Consumer Group 再起動時の `BUSYGROUP` エラーを握り潰す |
 | G-5 | publish 成功後にのみ `XACK`（処理前・例外時に ACK しない） |
 | G-6 | `hud.caption` publish 前にスキーマ検証 |
@@ -74,10 +75,43 @@ src/server.ts
 
 | 変数 | 既定値 | 説明 |
 |------|--------|------|
-| `REDIS_URL` | `redis://localhost:6379` | Redis 接続 URL。空欄なら Consumer 無効 |
+| `REDIS_URL` | `redis://localhost:6379` | Redis 接続 URL。**未設定時はローカル既定値を自動使用**（`.env` 不要）。空文字列にすると Consumer 無効 |
 | `REDIS_STREAM_KEY` | `aibyss:events` | Redis Streams キー |
 | `V2_HUD_PORT` | `3200` | HUD サーバのポート |
 | `AIBYSS_SCHEMA_PATH` | （自動探索） | `event-envelope-0.1.schema.json` への絶対パス |
+
+## Step 6 スモークテスト — V2 の役割と成功判定
+
+> **前提**: `.env.example` を `.env` にコピー済みであること（既定値のまま動作するため編集不要）。  
+> Redis・C2 起動済み。`pnpm dev` で V2 を起動してから L2 エミッタを実行すること。
+
+### V2 成功ログ
+
+```
+[v2] HUD サーバ起動: http://localhost:3200
+[v2] Redis 接続完了: redis://localhost:6379
+```
+
+`tts.done` を受信したとき追加で出力するログ（`console.error` ではなく正常フロー）:
+
+```
+(ログには出ないが)  → hud.caption が XADD されブラウザへ broadcast される
+```
+
+### ブラウザでの確認
+
+1. `http://localhost:3200` を開く（字幕エリアが白枠＝待機中）
+2. L2 エミッタを実行する
+3. 字幕エリアに `llm.final.payload.text`（LLM ダミー応答テキスト）が数秒表示されれば **E 条件クリア**
+4. 右上のイベントログ欄に `hud.caption` が 1 件追記されれば **V2 → C2 連携クリア**
+
+### C2 タイムラインで V2 分の保存を確認
+
+```powershell
+$sid = "L2 エミッタの stream_id"
+Invoke-RestMethod "http://localhost:8100/timeline?stream_id=$sid" | ConvertTo-Json -Depth 5
+# total: 4 かつ 4件目 type="hud.caption" source="nautilus-v2" であることを確認
+```
 
 ---
 

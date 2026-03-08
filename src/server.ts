@@ -13,7 +13,7 @@ import { createClient } from "redis";
 import { buildHudCaption, type EventEnvelope } from "./events.js";
 import { ensureConsumerGroup, publishEvent } from "./bus.js";
 
-const REDIS_URL = process.env.REDIS_URL ?? "";
+const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:6379";
 const STREAM_KEY = process.env.REDIS_STREAM_KEY ?? "aibyss:events";
 const PORT = parseInt(process.env.V2_HUD_PORT ?? "3200", 10);
 const CONSUMER_GROUP = "cg-v2";
