@@ -1,4 +1,9 @@
-# Byte-compiled / optimized / DLL files
+# ── Node.js ──────────────────────────────────────────────────────
+node_modules/
+dist/
+.env
+
+# ── Byte-compiled / optimized / DLL files ────────────────────────
 __pycache__/
 *.py[codz]
 *$py.class

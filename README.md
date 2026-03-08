@@ -1,5 +1,86 @@
 # aibyss-nautilus-v2
 
+Walking Skeleton Step 5 — 最小 HUD サーバ。  
+`tts.done` を Redis Streams から購読し `hud.caption` を生成、ブラウザ（SSE）へリアルタイムに字幕を表示する。
+
+## セットアップ
+
+**前提**
+
+- Node.js 20+ / pnpm 9+
+- Redis（`aibyss-workspace` の `docker compose up -d` で起動）
+- `aibyss-workspace` リポジトリが隣のディレクトリに存在する（スキーマ自動探索用）
+
+```bash
+# 依存インストール
+pnpm install
+
+# 環境変数
+cp .env.example .env   # 必要に応じて編集
+
+# 開発サーバ起動
+pnpm dev
+```
+
+## 動作確認
+
+```bash
+# ブラウザで HUD を開く
+start http://localhost:3200
+
+# L2 エミッタでイベントを流す（aibyss-lab-lounge リポジトリで）
+uv run python -m lab_lounge.emitter "テスト字幕"
+```
+
+字幕エリアにテキストが表示されれば疎通成功。
+
+## テスト
+
+```bash
+pnpm test
+```
+
+Redis 接続不要。全テストはモックベース。
+
+## アーキテクチャ
+
+```
+tts.done (Redis Streams)
+    │
+    ▼ [Consumer Group: cg-v2]
+src/server.ts
+    │  buildHudCaption() ← src/events.ts
+    │  validateEvent()   ← src/schema.ts  (G-6)
+    │
+    ├─ XADD → hud.caption (Redis Streams)
+    └─ SSE broadcast
+         │
+         ▼
+   public/index.html  (ブラウザ字幕 HUD)
+```
+
+**Guardrails**
+
+| # | 内容 |
+|---|------|
+| G-1 | `stream_idx` は Event Envelope に含めない（C2 の専権事項） |
+| G-2 | `POST /events` への HTTP 呼び出し禁止。Redis Streams（XADD）のみ |
+| G-4 | Consumer Group 再起動時の `BUSYGROUP` エラーを握り潰す |
+| G-5 | publish 成功後にのみ `XACK`（処理前・例外時に ACK しない） |
+| G-6 | `hud.caption` publish 前にスキーマ検証 |
+| G-7 | `trace_id` は将来 W3C Trace Context に揃える（TODO コメント有り） |
+
+## 環境変数一覧
+
+| 変数 | 既定値 | 説明 |
+|------|--------|------|
+| `REDIS_URL` | `redis://localhost:6379` | Redis 接続 URL。空欄なら Consumer 無効 |
+| `REDIS_STREAM_KEY` | `aibyss:events` | Redis Streams キー |
+| `V2_HUD_PORT` | `3200` | HUD サーバのポート |
+| `AIBYSS_SCHEMA_PATH` | （自動探索） | `event-envelope-0.1.schema.json` への絶対パス |
+
+---
+
 ## 3. Nautilus-V2（V2）機能概要
 
 ### 3.1 目的

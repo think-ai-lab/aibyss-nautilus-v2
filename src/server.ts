@@ -1,0 +1,144 @@
+/**
+ * server.ts — Nautilus V2 HUD サーバ
+ *
+ * - GET /        → public/index.html
+ * - GET /sse     → SSE (hud.caption イベントをブラウザへプッシュ)
+ * - Redis Streams Consumer: tts.done を購読 → hud.caption を生成・publish
+ */
+
+import "dotenv/config";
+import { createServer, type ServerResponse } from "node:http";
+import { readFileSync } from "node:fs";
+import { createClient } from "redis";
+import { buildHudCaption, type EventEnvelope } from "./events.js";
+import { ensureConsumerGroup, publishEvent } from "./bus.js";
+
+const REDIS_URL = process.env.REDIS_URL ?? "";
+const STREAM_KEY = process.env.REDIS_STREAM_KEY ?? "aibyss:events";
+const PORT = parseInt(process.env.V2_HUD_PORT ?? "3200", 10);
+const CONSUMER_GROUP = "cg-v2";
+const CONSUMER_NAME = `v2-${process.pid}`;
+
+// public/index.html をサーバ起動時に読み込む
+const INDEX_HTML = readFileSync(new URL("../public/index.html", import.meta.url), "utf-8");
+
+// SSE クライアント管理
+const sseClients = new Set<ServerResponse>();
+
+function broadcast(caption: EventEnvelope): void {
+  const data = JSON.stringify(caption);
+  for (const res of sseClients) {
+    res.write(`data: ${data}\n\n`);
+  }
+}
+
+async function startConsumeLoop(
+  subClient: ReturnType<typeof createClient>,
+  pubClient: ReturnType<typeof createClient>
+): Promise<void> {
+  await ensureConsumerGroup(subClient);
+
+  for (;;) {
+    const results = await subClient.xReadGroup(
+      CONSUMER_GROUP,
+      CONSUMER_NAME,
+      [{ key: STREAM_KEY, id: ">" }],
+      { COUNT: 10, BLOCK: 2000 }
+    );
+
+    if (!results) continue;
+
+    for (const stream of results) {
+      for (const msg of stream.messages) {
+        try {
+          const raw = msg.message["event"];
+          if (!raw) {
+            await subClient.xAck(STREAM_KEY, CONSUMER_GROUP, msg.id);
+            continue;
+          }
+
+          const event = JSON.parse(raw) as EventEnvelope;
+
+          // hud.caption は自身が publish したものなので再処理しない (再発行ループ防止)
+          if (event.type === "hud.caption") {
+            await subClient.xAck(STREAM_KEY, CONSUMER_GROUP, msg.id);
+            continue;
+          }
+
+          if (event.type === "tts.done") {
+            // G-6: buildHudCaption 内でスキーマ検証済み
+            const caption = buildHudCaption(event);
+            // G-5: publish 成功後に XACK
+            await publishEvent(pubClient, caption);
+            broadcast(caption);
+          }
+
+          await subClient.xAck(STREAM_KEY, CONSUMER_GROUP, msg.id);
+        } catch (err) {
+          console.error("[v2] メッセージ処理エラー:", msg.id, err);
+          // ACK して同メッセージで無限ループしない
+          await subClient.xAck(STREAM_KEY, CONSUMER_GROUP, msg.id);
+        }
+      }
+    }
+  }
+}
+
+// ── HTTP サーバ ──────────────────────────────────────────────────
+
+const server = createServer((req, res) => {
+  if (req.url === "/sse") {
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      "Connection": "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+    res.write("retry: 3000\n\n");
+    sseClients.add(res);
+    req.on("close", () => sseClients.delete(res));
+    return;
+  }
+
+  if (req.url === "/" || req.url === "/index.html") {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(INDEX_HTML);
+    return;
+  }
+
+  res.writeHead(404);
+  res.end("Not Found");
+});
+
+// ── 起動 ─────────────────────────────────────────────────────────
+
+async function main(): Promise<void> {
+  server.listen(PORT, () => {
+    console.log(`[v2] HUD サーバ起動: http://localhost:${PORT}`);
+  });
+
+  if (!REDIS_URL) {
+    console.warn("[v2] REDIS_URL が未設定のため Redis Consumer を無効化します");
+    return;
+  }
+
+  const subClient = createClient({ url: REDIS_URL });
+  const pubClient = createClient({ url: REDIS_URL });
+
+  subClient.on("error", (err) => console.error("[v2] Redis sub エラー:", err));
+  pubClient.on("error", (err) => console.error("[v2] Redis pub エラー:", err));
+
+  await subClient.connect();
+  await pubClient.connect();
+  console.log("[v2] Redis 接続完了:", REDIS_URL);
+
+  startConsumeLoop(subClient, pubClient).catch((err) => {
+    console.error("[v2] Consumer ループ異常終了:", err);
+    process.exit(1);
+  });
+}
+
+main().catch((err) => {
+  console.error("[v2] 起動失敗:", err);
+  process.exit(1);
+});

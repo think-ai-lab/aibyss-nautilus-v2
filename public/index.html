@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>A.I.byss HUD</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      background: #111;
+      color: #fff;
+      font-family: "Noto Sans JP", sans-serif;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    /* 字幕エリア */
+    #caption-area {
+      position: fixed;
+      bottom: 48px;
+      left: 50%;
+      transform: translateX(-50%);
+      max-width: 80vw;
+      background: rgba(0, 0, 0, 0.6);
+      color: #ffffff;
+      font-size: 18px;
+      line-height: 1.6;
+      padding: 8px 20px;
+      border-radius: 4px;
+      text-align: center;
+      min-height: 2.5em;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      opacity: 0;
+      transition: opacity 0.4s ease;
+    }
+    #caption-area.visible { opacity: 1; }
+
+    /* 接続ステータス */
+    #status {
+      position: fixed;
+      top: 10px;
+      left: 12px;
+      font-size: 11px;
+      color: #888;
+    }
+    #status.connected    { color: #4fc44f; }
+    #status.disconnected { color: #e44; }
+
+    /* イベントログ */
+    #event-log {
+      position: fixed;
+      top: 10px;
+      right: 10px;
+      width: 320px;
+      max-height: 40vh;
+      overflow-y: auto;
+      background: rgba(0, 0, 0, 0.75);
+      border: 1px solid #333;
+      border-radius: 4px;
+      padding: 6px 8px;
+      font-size: 11px;
+      font-family: monospace;
+    }
+    #event-log h3  { color: #888; margin-bottom: 4px; font-size: 11px; font-weight: normal; }
+    .log-entry     { border-bottom: 1px solid #2a2a2a; padding: 3px 0; color: #bbb; }
+    .log-type      { color: #7af; font-weight: bold; }
+    .log-text      { color: #ddd; }
+  </style>
+</head>
+<body>
+
+  <div id="status">● 接続中...</div>
+
+  <div id="caption-area"></div>
+
+  <div id="event-log">
+    <h3>Event Log (最新 20 件)</h3>
+    <div id="log-entries"></div>
+  </div>
+
+  <script>
+    const captionEl    = document.getElementById("caption-area");
+    const logEntriesEl = document.getElementById("log-entries");
+    const statusEl     = document.getElementById("status");
+
+    const MAX_LOG = 20;
+    let captionTimer   = null;
+
+    function showCaption(payload) {
+      captionEl.textContent = payload.text ?? "";
+      captionEl.classList.add("visible");
+      if (captionTimer) clearTimeout(captionTimer);
+      captionTimer = setTimeout(() => captionEl.classList.remove("visible"), payload.display_ms ?? 4000);
+    }
+
+    function addLogEntry(event) {
+      const el = document.createElement("div");
+      el.className = "log-entry";
+      const text = (event.payload?.text ?? "").slice(0, 40);
+      el.innerHTML =
+        `<span class="log-type">${event.type}</span> `
+        + `<span class="log-text">${text}</span>`;
+      logEntriesEl.prepend(el);
+      while (logEntriesEl.children.length > MAX_LOG) {
+        logEntriesEl.lastChild.remove();
+      }
+    }
+
+    function connect() {
+      const es = new EventSource("/sse");
+
+      es.onopen = () => {
+        statusEl.textContent = "● 接続済み";
+        statusEl.className = "connected";
+      };
+
+      es.onmessage = (e) => {
+        try {
+          const event = JSON.parse(e.data);
+          if (event.type === "hud.caption") {
+            showCaption(event.payload);
+            addLogEntry(event);
+          }
+        } catch (err) {
+          console.error("[hud] parse error:", err);
+        }
+      };
+
+      es.onerror = () => {
+        statusEl.textContent = "● 切断 (再接続中...)";
+        statusEl.className = "disconnected";
+        es.close();
+        setTimeout(connect, 3000);
+      };
+    }
+
+    connect();
+  </script>
+</body>
+</html>
