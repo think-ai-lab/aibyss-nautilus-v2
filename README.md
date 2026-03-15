@@ -34,6 +34,52 @@ uv run python -m lab_lounge.emitter "テスト字幕"
 
 字幕エリアにテキストが表示されれば疎通成功。
 
+## real E2E での HUD 確認（Phase 1〜5 完了後）
+
+L2 が real LLM + real TTS で動作している状態では、  
+`tts.done` を受信した V2 が **実際の LLM 応答テキスト**を字幕として表示する。
+
+### 確認手順
+
+1. Redis / C2 / V2 / VOICEVOX を起動する（順番は `aibyss-workspace/docs/plan/real-e2e.md` 参照）
+2. ブラウザで http://localhost:3200 を開いておく
+3. L2 エミッタを実行する
+
+```powershell
+# audio-file path（推奨：再現性高い）
+cd aibyss-lab-lounge
+$SID = "hud-$(Get-Date -Format 'HHmmss')"
+uv run python -m lab_lounge.emitter --audio-file samples/test_q.wav --stream-id $SID
+
+# または マイク 1 往復
+uv run python -m lab_lounge.run_once --stream-id $SID
+```
+
+4. ブラウザに字幕が表示されることを確認する
+5. C2 で `hud.caption` が保存されたことを確認する
+
+```powershell
+(Invoke-RestMethod "http://localhost:8100/timeline?stream_id=$SID").events |
+  Where-Object { $_.type -eq "hud.caption" } | ConvertTo-Json -Depth 4
+```
+
+### hud.caption イベントの構造
+
+```json
+{
+  "type": "hud.caption",
+  "source": "nautilus-v2",
+  "payload": {
+    "text": "<LLM 応答テキスト>",
+    "duration_ms": <tts.done の duration_ms>
+  },
+  "links": ["<tts.done の event_id>"]
+}
+```
+
+> `hud.caption.payload.text` は `tts.done.payload` から文字起こしを引用します。  
+> ダミーモードでは `"ダミー応答: <入力テキスト>"` が表示されます。
+
 ## テスト
 
 ```bash
