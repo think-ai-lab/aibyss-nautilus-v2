@@ -10,7 +10,7 @@ import "dotenv/config";
 import { createServer, type ServerResponse } from "node:http";
 import { readFileSync } from "node:fs";
 import { createClient } from "redis";
-import { buildHudCaption, type EventEnvelope } from "./events.js";
+import { buildHudCaption, buildHudCaptionFromBubble, type EventEnvelope } from "./events.js";
 import { ensureConsumerGroup, publishEvent } from "./bus.js";
 
 const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:6379";
@@ -19,8 +19,9 @@ const PORT = parseInt(process.env.V2_HUD_PORT ?? "3200", 10);
 const CONSUMER_GROUP = "cg-v2";
 const CONSUMER_NAME = `v2-${process.pid}`;
 
-// public/index.html をサーバ起動時に読み込む
+// public/*.html をサーバ起動時に読み込む
 const INDEX_HTML = readFileSync(new URL("../public/index.html", import.meta.url), "utf-8");
+const BUBBLE_HTML = readFileSync(new URL("../public/bubble.html", import.meta.url), "utf-8");
 
 // SSE クライアント管理
 const sseClients = new Set<ServerResponse>();
@@ -73,6 +74,15 @@ async function startConsumeLoop(
             broadcast(caption);
           }
 
+          if (event.type === "bubble.update") {
+            // IR-1: 開発者 HUD 向け hud.caption を生成・publish
+            const caption = buildHudCaptionFromBubble(event);
+            await publishEvent(pubClient, caption);
+            broadcast(caption);
+            // IR-2: OBS 吹き出し向けに生の bubble.update を SSE 転送
+            broadcast(event);
+          }
+
           await subClient.xAck(STREAM_KEY, CONSUMER_GROUP, msg.id);
         } catch (err) {
           console.error("[v2] メッセージ処理エラー:", msg.id, err);
@@ -106,6 +116,12 @@ const server = createServer((req, res) => {
     return;
   }
 
+  if (req.url === "/bubble" || req.url === "/bubble.html") {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(BUBBLE_HTML);
+    return;
+  }
+
   res.writeHead(404);
   res.end("Not Found");
 });
@@ -113,8 +129,9 @@ const server = createServer((req, res) => {
 // ── 起動 ─────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
-  server.listen(PORT, () => {
-    console.log(`[v2] HUD サーバ起動: http://localhost:${PORT}`);
+  const HOST = process.env.V2_HUD_HOST ?? "0.0.0.0";
+  server.listen(PORT, HOST, () => {
+    console.log(`[v2] HUD サーバ起動: http://${HOST}:${PORT}`);
   });
 
   if (!REDIS_URL) {

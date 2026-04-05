@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>A.I.byss Bubble Overlay</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;700&display=swap" rel="stylesheet">
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      background: transparent;
+      font-family: "Noto Sans JP", sans-serif;
+      width: 400px;
+      height: 120px;
+      overflow: hidden;
+    }
+
+    #bubble {
+      position: absolute;
+      bottom: 8px;
+      left: 8px;
+      right: 8px;
+      background: rgba(0, 0, 0, 0.7);
+      border-radius: 12px;
+      padding: 10px 16px;
+      border-left: 4px solid #888;
+      opacity: 0;
+      transform: translateY(8px);
+      transition: opacity 0.3s ease, transform 0.3s ease;
+    }
+    #bubble.visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+    #bubble.hiding {
+      opacity: 0;
+      transform: translateY(8px);
+      transition: opacity 0.5s ease, transform 0.5s ease;
+    }
+
+    #bubble-character {
+      font-size: 11px;
+      font-weight: 700;
+      margin-bottom: 2px;
+      color: #ccc;
+    }
+
+    #bubble-text {
+      font-size: 15px;
+      line-height: 1.5;
+      color: #fff;
+    }
+
+    #bubble-step {
+      position: absolute;
+      top: 8px;
+      right: 12px;
+      font-size: 10px;
+      color: #888;
+    }
+
+    /* キャラクター別アクセントカラー */
+    #bubble.char-mimi     { border-left-color: #a06cd5; }
+    #bubble.char-chisame  { border-left-color: #5b9bd5; }
+    #bubble.char-sakura   { border-left-color: #e8d44e; }
+    #bubble.char-octamaid { border-left-color: #4ecdc4; }
+    #bubble.char-ruka     { border-left-color: #e8a04e; }
+
+    #bubble.char-mimi     #bubble-character { color: #c49de8; }
+    #bubble.char-chisame  #bubble-character { color: #7db4e8; }
+    #bubble.char-sakura   #bubble-character { color: #f0e06e; }
+    #bubble.char-octamaid #bubble-character { color: #6ee8de; }
+    #bubble.char-ruka     #bubble-character { color: #f0c06e; }
+  </style>
+</head>
+<body>
+
+  <div id="bubble">
+    <div id="bubble-character"></div>
+    <div id="bubble-text"></div>
+    <div id="bubble-step"></div>
+  </div>
+
+  <script>
+    const bubbleEl     = document.getElementById("bubble");
+    const characterEl  = document.getElementById("bubble-character");
+    const textEl       = document.getElementById("bubble-text");
+    const stepEl       = document.getElementById("bubble-step");
+
+    const CHARACTER_NAMES = {
+      mimi:     "\u30df\u30df\u30fb\u30aa\u30af\u30bf\u30f4\u30a3\u30a2",
+      chisame:  "\u6ce2\u5fc3\u3061\u3055\u3081",
+      sakura:   "\u516b\u91cd\u7b20\u3055\u304f\u3089",
+      octamaid: "\u30aa\u30af\u30bf\u30e1\u30a4\u30c9",
+      ruka:     "\u5742\u6771\u30eb\u30ab",
+    };
+
+    const STEP_LABELS = {
+      searching: "\u691c\u7d22\u4e2d",
+      thinking:  "\u601d\u8003\u4e2d",
+      answering: "\u5fdc\u7b54\u6e96\u5099",
+      done:      "",
+    };
+
+    const STEP_ORDER = ["searching", "thinking", "answering", "done"];
+
+    let currentTraceId = null;
+    let currentStepIdx = -1;
+    let safetyTimer    = null;
+
+    function showBubble(payload, traceId) {
+      const { character, step, text } = payload;
+
+      // 新しい trace_id ならリセット
+      if (traceId !== currentTraceId) {
+        currentTraceId = traceId;
+        currentStepIdx = -1;
+      }
+
+      const stepIdx = STEP_ORDER.indexOf(step);
+
+      // done → 非表示
+      if (step === "done") {
+        hideBubble();
+        return;
+      }
+
+      // ステップが戻る場合は無視（同一 trace_id 内）
+      if (stepIdx >= 0 && stepIdx <= currentStepIdx) return;
+      currentStepIdx = stepIdx;
+
+      // キャラクター別クラス
+      bubbleEl.className = `char-${character}`;
+
+      characterEl.textContent = CHARACTER_NAMES[character] || character;
+      textEl.textContent = text || "";
+      stepEl.textContent = STEP_LABELS[step] || step;
+
+      // 表示
+      bubbleEl.classList.add("visible");
+
+      // 安全弁タイマーリセット
+      if (safetyTimer) clearTimeout(safetyTimer);
+      safetyTimer = setTimeout(hideBubble, 15000);
+    }
+
+    function hideBubble() {
+      if (safetyTimer) { clearTimeout(safetyTimer); safetyTimer = null; }
+      bubbleEl.classList.remove("visible");
+      bubbleEl.classList.add("hiding");
+      setTimeout(() => {
+        bubbleEl.classList.remove("hiding");
+        currentTraceId = null;
+        currentStepIdx = -1;
+      }, 500);
+    }
+
+    function connect() {
+      const es = new EventSource("/sse");
+
+      es.onmessage = (e) => {
+        try {
+          const event = JSON.parse(e.data);
+          if (event.type === "bubble.update") {
+            showBubble(event.payload, event.trace_id);
+          }
+          // tts.done でも非表示にする（安全弁）
+          if (event.type === "tts.done") {
+            hideBubble();
+          }
+        } catch (err) {
+          console.error("[bubble] parse error:", err);
+        }
+      };
+
+      es.onerror = () => {
+        es.close();
+        setTimeout(connect, 3000);
+      };
+    }
+
+    connect();
+  </script>
+</body>
+</html>

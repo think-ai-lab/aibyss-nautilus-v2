@@ -124,6 +124,9 @@
             showCaption(event.payload);
             addLogEntry(event);
           }
+          if (event.type === "bubble.update") {
+            addLogEntry(event);
+          }
         } catch (err) {
           console.error("[hud] parse error:", err);
         }
