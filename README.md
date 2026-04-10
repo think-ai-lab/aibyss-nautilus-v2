@@ -124,6 +124,7 @@ src/server.ts
 | `REDIS_URL` | `redis://localhost:6379` | Redis 接続 URL。**未設定時はローカル既定値を自動使用**（`.env` 不要）。空文字列にすると Consumer 無効 |
 | `REDIS_STREAM_KEY` | `aibyss:events` | Redis Streams キー |
 | `V2_HUD_PORT` | `3200` | HUD サーバのポート |
+| `V2_HUD_HOST` | `0.0.0.0` | HUD サーバのバインドホスト |
 | `AIBYSS_SCHEMA_PATH` | （自動探索） | `event-envelope-0.1.schema.json` への絶対パス |
 
 ## Step 6 スモークテスト — V2 の役割と成功判定
