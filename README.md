@@ -1,7 +1,9 @@
 # aibyss-nautilus-v2
 
-Walking Skeleton Step 5 — 最小 HUD サーバ。  
+A.I.byss Suite の「操舵輪」。最小 HUD サーバ。
 `tts.done` を Redis Streams から購読し `hud.caption` を生成、ブラウザ（SSE）へリアルタイムに字幕を表示する。
+
+> **テスト**: 35 passed
 
 ## セットアップ
 
