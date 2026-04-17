@@ -99,10 +99,11 @@
       searching: "\u691c\u7d22\u4e2d",
       thinking:  "\u601d\u8003\u4e2d",
       answering: "\u5fdc\u7b54\u6e96\u5099",
+      speaking:  "",
       done:      "",
     };
 
-    const STEP_ORDER = ["searching", "thinking", "answering", "done"];
+    const STEP_ORDER = ["thinking", "searching", "answering", "speaking", "done"];
 
     let currentTraceId = null;
     let currentStepIdx = -1;
@@ -126,7 +127,9 @@
       }
 
       // ステップが戻る場合は無視（同一 trace_id 内）
-      if (stepIdx >= 0 && stepIdx <= currentStepIdx) return;
+      // ただし speaking / searching はチャンクごと・ツールごとに繰り返し受信されるため、
+      // 同等 step も前進扱い (Sprint Axis D Block 3: Agent が複数回ツールを呼ぶため)
+      if (step !== "speaking" && step !== "searching" && stepIdx >= 0 && stepIdx <= currentStepIdx) return;
       currentStepIdx = stepIdx;
 
       // キャラクター別クラス
@@ -134,14 +137,16 @@
 
       characterEl.textContent = CHARACTER_NAMES[character] || character;
       textEl.textContent = text || "";
-      stepEl.textContent = STEP_LABELS[step] || step;
+      // speaking 等の STEP_LABELS が空文字のステップでは step 名を出さない
+      stepEl.textContent = STEP_LABELS[step] ?? step;
 
       // 表示
       bubbleEl.classList.add("visible");
 
       // 安全弁タイマーリセット
+      // VOICEPEAK 140 字チャンクは最大 ~20 秒 + 最終 5 秒待機 → 30 秒で余裕
       if (safetyTimer) clearTimeout(safetyTimer);
-      safetyTimer = setTimeout(hideBubble, 15000);
+      safetyTimer = setTimeout(hideBubble, 30000);
     }
 
     function hideBubble() {
@@ -164,10 +169,10 @@
           if (event.type === "bubble.update") {
             showBubble(event.payload, event.trace_id);
           }
-          // tts.done でも非表示にする（安全弁）
-          if (event.type === "tts.done") {
-            hideBubble();
-          }
+          // tts.done による非表示は削除
+          // (Sprint Axis D Block 1: 最終チャンク再生完了 + 5 秒後に
+          //  run_loop が bubble.update step=done を発行するため、
+          //  tts.done 時点で消すと 5 秒の残余表示が阻害される)
         } catch (err) {
           console.error("[bubble] parse error:", err);
         }

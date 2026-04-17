@@ -71,6 +71,7 @@ const BUBBLE_DISPLAY_MS: Record<string, number> = {
   searching: 3000,
   thinking: 3000,
   answering: 3000,
+  speaking: 6000,
   done: 1000,
 };
 

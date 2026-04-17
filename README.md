@@ -1,9 +1,16 @@
 # aibyss-nautilus-v2
 
-A.I.byss Suite の「操舵輪」。最小 HUD サーバ。
-`tts.done` を Redis Streams から購読し `hud.caption` を生成、ブラウザ（SSE）へリアルタイムに字幕を表示する。
+A.I.byss Suite の「操舵輪」。HUD サーバ + OBS オーバーレイ。
+`tts.done` / `bubble.update` を Redis Streams から購読し、ブラウザ (SSE) へリアルタイムに字幕・吹き出しを表示する。
 
 > **テスト**: 35 passed
+
+### HUD エンドポイント
+
+| URL | 用途 | OBS ブラウザソースサイズ |
+|-----|------|----------------------|
+| `http://localhost:3200/` | 字幕 + イベントログ (開発用) | フル画面 |
+| `http://localhost:3200/bubble` | 吹き出しオーバーレイ (配信用) | 1600×400 |
 
 ## セットアップ
 
@@ -17,11 +24,18 @@ A.I.byss Suite の「操舵輪」。最小 HUD サーバ。
 # 依存インストール
 pnpm install
 
-# 環境変数（ローカル Redis なら .env なしで起動可能。外部 Redis を使う場合のみ作成）
-cp .env.example .env   # 必要な場合のみ
+# 環境変数
+cp .env.example .env
+```
 
-# 開発サーバ起動
+### 起動
+
+```powershell
+# 本番 (aibyss:events ストリーム)
 pnpm dev
+
+# 開発 (aibyss:events-dev ストリーム、L2 dev / C2 dev と同じ)
+.\scripts\run_dev.ps1
 ```
 
 ## 動作確認

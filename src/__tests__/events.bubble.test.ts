@@ -75,6 +75,15 @@ describe("buildHudCaptionFromBubble", () => {
     expect(caption.payload.display_ms).toBe(3000);
   });
 
+  it("speaking の display_ms が 6000 である (Sprint Axis D Block 1: セリフテロップ)", () => {
+    const event = {
+      ...BUBBLE_UPDATE_BASE,
+      payload: { ...BUBBLE_UPDATE_BASE.payload, step: "speaking" },
+    };
+    const caption = buildHudCaptionFromBubble(event);
+    expect(caption.payload.display_ms).toBe(6000);
+  });
+
   it("done の display_ms が 1000 である", () => {
     const event = {
       ...BUBBLE_UPDATE_BASE,
