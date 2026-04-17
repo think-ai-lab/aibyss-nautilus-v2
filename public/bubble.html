@@ -126,6 +126,9 @@
         return;
       }
 
+      // pose_change → HUD のみ、bubble 表示不要 (Phase 3: 立ち絵切替通知)
+      if (step === "pose_change") return;
+
       // ステップが戻る場合は無視（同一 trace_id 内）
       // ただし speaking / searching はチャンクごと・ツールごとに繰り返し受信されるため、
       // 同等 step も前進扱い (Sprint Axis D Block 3: Agent が複数回ツールを呼ぶため)
