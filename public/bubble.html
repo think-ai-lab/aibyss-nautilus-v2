@@ -107,6 +107,7 @@
 
     let currentTraceId = null;
     let currentStepIdx = -1;
+    let currentStep    = null;  // 現在表示中のステップ (answering 中の進捗ステップ抑制に使用)
     let safetyTimer    = null;
 
     function showBubble(payload, traceId) {
@@ -116,6 +117,7 @@
       if (traceId !== currentTraceId) {
         currentTraceId = traceId;
         currentStepIdx = -1;
+        currentStep    = null;
       }
 
       const stepIdx = STEP_ORDER.indexOf(step);
@@ -129,11 +131,25 @@
       // pose_change → HUD のみ、bubble 表示不要 (Phase 3: 立ち絵切替通知)
       if (step === "pose_change") return;
 
+      // 発話中 (answering/speaking) のテロップは進捗テロップ (searching/thinking) で
+      // 上書きしない。caller が target に ask_character した直後、target の answering
+      // 表示中に caller の Agent が次のターン (例: 2 人目の ask_character_tool) に
+      // 進んで searching を発行しても、視聴者の耳が target の発話を聞いている間は
+      // 画面上のテロップも target の answering を維持する (Sprint Axis D Block 5)。
+      // 注: 別キャラの answering / speaking / done は受け入れて自然に切り替わる。
+      if (
+        (currentStep === "answering" || currentStep === "speaking") &&
+        (step === "searching" || step === "thinking")
+      ) {
+        return;
+      }
+
       // ステップが戻る場合は無視（同一 trace_id 内）
       // ただし speaking / searching はチャンクごと・ツールごとに繰り返し受信されるため、
       // 同等 step も前進扱い (Sprint Axis D Block 3: Agent が複数回ツールを呼ぶため)
       if (step !== "speaking" && step !== "searching" && stepIdx >= 0 && stepIdx <= currentStepIdx) return;
       currentStepIdx = stepIdx;
+      currentStep    = step;
 
       // キャラクター別クラス
       bubbleEl.className = `char-${character}`;
@@ -160,6 +176,7 @@
         bubbleEl.classList.remove("hiding");
         currentTraceId = null;
         currentStepIdx = -1;
+        currentStep    = null;
       }, 500);
     }
 
