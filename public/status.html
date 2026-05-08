@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>A.I.byss Character Status Dashboard</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      background: #0a0e14;
+      color: #ddd;
+      font-family: "HackGen", "BIZ UDPGothic", "Noto Sans JP", sans-serif;
+      min-height: 100vh;
+      padding: 24px;
+    }
+
+    /* ── ヘッダー ──────────────────────────── */
+    h1 {
+      font-size: 28px;
+      font-weight: normal;
+      color: #7af;
+      margin-bottom: 4px;
+      letter-spacing: 0.05em;
+    }
+    .subtitle {
+      font-size: 14px;
+      color: #666;
+      margin-bottom: 24px;
+    }
+
+    /* ── 接続ステータス (右上) ───────────────── */
+    #conn-status {
+      position: fixed;
+      top: 16px;
+      right: 24px;
+      font-size: 14px;
+      color: #888;
+      padding: 4px 12px;
+      border-radius: 12px;
+      background: rgba(0, 0, 0, 0.4);
+    }
+    #conn-status.connected    { color: #4fc44f; }
+    #conn-status.disconnected { color: #e44; }
+
+    /* ── キャラクターカード grid ──────────────── */
+    #cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+      gap: 16px;
+      max-width: 1600px;
+    }
+
+    .card {
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid #1f2937;
+      border-radius: 12px;
+      padding: 20px;
+      transition: border-color 0.3s ease, background 0.3s ease;
+    }
+    /* 状態に応じた左ボーダー強調 */
+    .card.status-ready        { border-left: 4px solid #555; }
+    .card.status-thinking     { border-left: 4px solid #fc4; background: rgba(255, 204, 68, 0.04); }
+    .card.status-tool_calling { border-left: 4px solid #7af; background: rgba(122, 170, 255, 0.04); }
+    .card.status-raisehand    { border-left: 4px solid #fa5; background: rgba(255, 165, 85, 0.06); }
+    .card.status-talking      { border-left: 4px solid #4fc44f; background: rgba(79, 196, 79, 0.04); }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+    .character-name {
+      font-size: 22px;
+      color: #fff;
+      letter-spacing: 0.04em;
+    }
+    /* status バッジ */
+    .status-badge {
+      font-size: 14px;
+      padding: 4px 12px;
+      border-radius: 12px;
+      background: #1f2937;
+      color: #888;
+      letter-spacing: 0.05em;
+    }
+    .card.status-ready        .status-badge { background: #2a2a2a; color: #aaa; }
+    .card.status-thinking     .status-badge { background: rgba(255, 204, 68, 0.2);  color: #fc4; }
+    .card.status-tool_calling .status-badge { background: rgba(122, 170, 255, 0.2); color: #7af; }
+    .card.status-raisehand    .status-badge { background: rgba(255, 165, 85, 0.25); color: #fa5; }
+    .card.status-talking      .status-badge { background: rgba(79, 196, 79, 0.2);   color: #4fc44f; }
+
+    .card-meta {
+      font-size: 13px;
+      color: #666;
+      margin-top: 8px;
+    }
+    .card-meta-row {
+      display: flex;
+      gap: 8px;
+      padding: 4px 0;
+    }
+    .meta-key {
+      color: #555;
+      min-width: 60px;
+    }
+    .meta-value {
+      color: #ccc;
+      flex: 1;
+      overflow-wrap: break-word;
+      word-break: break-word;
+    }
+    /* Talking 時の text は読みやすさ重視で大きめ */
+    .card.status-talking .meta-value.text-content {
+      color: #fff;
+      font-size: 15px;
+      line-height: 1.5;
+    }
+
+    /* 最終更新タイムスタンプ */
+    .card-timestamp {
+      font-size: 11px;
+      color: #444;
+      margin-top: 8px;
+      text-align: right;
+    }
+  </style>
+</head>
+<body>
+
+  <h1>🌊 A.I.byss Character Status</h1>
+  <p class="subtitle">Phase 0.5-B-α: Real-time character internal state dashboard</p>
+
+  <div id="conn-status">● 接続中...</div>
+
+  <div id="cards"></div>
+
+  <script>
+    // ── 既知キャラ一覧 (data/characters.json と同期) ────
+    // L2 で set_status されていないキャラも初期表示するため、ここで明示。
+    // 新キャラ追加時は本リストも更新 (Phase 0.5-B-γ で characters API から動的取得検討)。
+    const KNOWN_CHARACTERS = [
+      { slug: "ruka",     label: "ルカ" },
+      { slug: "mimi",     label: "ミミ様" },
+      { slug: "chisame",  label: "ちさめ" },
+      { slug: "sakura",   label: "さくら" },
+      { slug: "octamaid", label: "オクタメイド" },
+    ];
+
+    // 各キャラの最新 status を保持 (= 同 status だと SSE が来ない時の整合性維持)
+    const characterStates = new Map();
+
+    // ── DOM 構築 ────────────────────────────
+    const cardsEl = document.getElementById("cards");
+    const connEl = document.getElementById("conn-status");
+
+    function buildCard(char) {
+      const card = document.createElement("div");
+      card.className = "card status-ready";
+      card.id = `card-${char.slug}`;
+      card.innerHTML = `
+        <div class="card-header">
+          <div class="character-name">${char.label}</div>
+          <div class="status-badge">READY</div>
+        </div>
+        <div class="card-meta" id="meta-${char.slug}">
+          <!-- metadata はここに動的挿入 -->
+        </div>
+        <div class="card-timestamp" id="ts-${char.slug}"></div>
+      `;
+      return card;
+    }
+
+    KNOWN_CHARACTERS.forEach((char) => {
+      cardsEl.appendChild(buildCard(char));
+      characterStates.set(char.slug, { status: "ready", metadata: null });
+    });
+
+    // ── カード更新 ──────────────────────────
+    function escapeHtml(text) {
+      // XSS 防止: LLM response が外部由来なので明示的にエスケープ
+      const div = document.createElement("div");
+      div.textContent = text;
+      return div.innerHTML;
+    }
+
+    function updateCard(slug, status, metadata) {
+      const card = document.getElementById(`card-${slug}`);
+      if (!card) {
+        // 未知キャラ: 動的にカード追加 (= L2 側で characters.json に未登録の slug が来た場合)
+        const newChar = { slug, label: slug };
+        cardsEl.appendChild(buildCard(newChar));
+        return updateCard(slug, status, metadata);
+      }
+
+      // 状態クラスを切り替え
+      card.className = `card status-${status}`;
+      card.querySelector(".status-badge").textContent = status.toUpperCase();
+
+      // metadata 描画 (= Talking 時の pose + text 等)
+      const metaEl = document.getElementById(`meta-${slug}`);
+      metaEl.innerHTML = "";
+      if (metadata && Object.keys(metadata).length > 0) {
+        if (metadata.pose) {
+          const row = document.createElement("div");
+          row.className = "card-meta-row";
+          row.innerHTML = `<span class="meta-key">pose:</span><span class="meta-value">${escapeHtml(metadata.pose)}</span>`;
+          metaEl.appendChild(row);
+        }
+        if (metadata.text) {
+          const row = document.createElement("div");
+          row.className = "card-meta-row";
+          row.innerHTML = `<span class="meta-key">text:</span><span class="meta-value text-content">${escapeHtml(metadata.text)}</span>`;
+          metaEl.appendChild(row);
+        }
+        // 既知でないキー (= 将来の拡張) も汎用的に表示
+        for (const [k, v] of Object.entries(metadata)) {
+          if (k === "pose" || k === "text") continue;
+          const row = document.createElement("div");
+          row.className = "card-meta-row";
+          row.innerHTML = `<span class="meta-key">${escapeHtml(k)}:</span><span class="meta-value">${escapeHtml(String(v))}</span>`;
+          metaEl.appendChild(row);
+        }
+      }
+
+      // timestamp
+      const tsEl = document.getElementById(`ts-${slug}`);
+      const now = new Date();
+      tsEl.textContent = `更新: ${now.toLocaleTimeString("ja-JP")}`;
+
+      characterStates.set(slug, { status, metadata });
+    }
+
+    // ── SSE 接続 ───────────────────────────
+    function connect() {
+      const sse = new EventSource("/sse");
+
+      sse.onopen = () => {
+        connEl.textContent = "● 接続済み";
+        connEl.className = "connected";
+      };
+
+      sse.onerror = () => {
+        connEl.textContent = "● 切断 (再接続中...)";
+        connEl.className = "disconnected";
+      };
+
+      sse.onmessage = (msg) => {
+        try {
+          const ev = JSON.parse(msg.data);
+          // character.status.update event のみ処理 (= 他 event type は無視)
+          if (ev.type !== "character.status.update") return;
+          const p = ev.payload || {};
+          if (!p.character || !p.status) return;
+          updateCard(p.character, p.status, p.metadata || null);
+        } catch (err) {
+          console.warn("SSE event parse error:", err);
+        }
+      };
+    }
+
+    connect();
+  </script>
+
+</body>
+</html>

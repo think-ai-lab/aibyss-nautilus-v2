@@ -22,6 +22,8 @@ const CONSUMER_NAME = `v2-${process.pid}`;
 // public/*.html をサーバ起動時に読み込む
 const INDEX_HTML = readFileSync(new URL("../public/index.html", import.meta.url), "utf-8");
 const BUBBLE_HTML = readFileSync(new URL("../public/bubble.html", import.meta.url), "utf-8");
+// Phase 0.5-B-α (L2 側で発行): キャラクター状態 dashboard 用 HTML
+const STATUS_HTML = readFileSync(new URL("../public/status.html", import.meta.url), "utf-8");
 
 // SSE クライアント管理
 const sseClients = new Set<ServerResponse>();
@@ -83,6 +85,15 @@ async function startConsumeLoop(
             broadcast(event);
           }
 
+          // Phase 0.5-B-α (L2 側で発行): キャラクター内部状態
+          // (Ready/Thinking/ToolCalling/Raisehand/Talking) を /status dashboard に
+          // SSE 転送する。新規 hud.caption は生成せず、生 event を素通し。
+          // 受信側 (status.html) が payload.character / payload.status / payload.metadata
+          // を解釈してカードを更新する。未対応 type は ACK のみで影響なし (後方互換)。
+          if (event.type === "character.status.update") {
+            broadcast(event);
+          }
+
           await subClient.xAck(STREAM_KEY, CONSUMER_GROUP, msg.id);
         } catch (err) {
           console.error("[v2] メッセージ処理エラー:", msg.id, err);
@@ -119,6 +130,15 @@ const server = createServer((req, res) => {
   if (req.url === "/bubble" || req.url === "/bubble.html") {
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     res.end(BUBBLE_HTML);
+    return;
+  }
+
+  // Phase 0.5-B-α: キャラクター状態 dashboard
+  // 配信中にルカが「今どのキャラが何してる」を一覧確認するための開発者向けページ。
+  // 本番配信画面 (= /bubble) には出さない。
+  if (req.url === "/status" || req.url === "/status.html") {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(STATUS_HTML);
     return;
   }
 
