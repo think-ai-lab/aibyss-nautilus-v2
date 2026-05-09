@@ -39,13 +39,29 @@ describe("status.html (Phase 0.5-B-α)", () => {
     expect(STATUS_HTML).toContain('slug: "ruka"');
   });
 
-  it("5 status 値すべてに対する CSS スタイルを持つ", () => {
-    // L2 の CharacterStatus enum 5 値すべて
+  it("7 status 値すべてに対する CSS スタイルを持つ", () => {
+    // L2 の CharacterStatus enum 7 値すべて
+    // Phase 0.5-B-α (5 値): ready / thinking / tool_calling / raisehand / talking
+    // Phase 0.5-D-d-1 (+2 値): raisehand_progressing / raisehand_ready
     expect(STATUS_HTML).toContain("status-ready");
     expect(STATUS_HTML).toContain("status-thinking");
     expect(STATUS_HTML).toContain("status-tool_calling");
     expect(STATUS_HTML).toContain("status-raisehand");
+    expect(STATUS_HTML).toContain("status-raisehand_progressing");
+    expect(STATUS_HTML).toContain("status-raisehand_ready");
     expect(STATUS_HTML).toContain("status-talking");
+  });
+
+  it("Phase 0.5-D-d-1 新ステータスに視認性向上のためのアニメーション/ラベルを持つ", () => {
+    // RAISEHAND_PROGRESSING は pulse アニメーション (= BG LLM 思考中の鼓動感)
+    expect(STATUS_HTML).toContain("pulse-progressing");
+    expect(STATUS_HTML).toContain("@keyframes pulse-progressing");
+
+    // ラベルはルカが HUD で approval タイミングを判断するための記号付き
+    // RAISEHAND_PROGRESSING: 「…」で思考中を示唆
+    expect(STATUS_HTML).toContain("RH_PROGRESSING");
+    // RAISEHAND_READY: 「✓」で準備完了、approval 待ちを示唆
+    expect(STATUS_HTML).toContain("RH_READY ✓");
   });
 
   it("XSS 防止のため textContent でエスケープしている", () => {

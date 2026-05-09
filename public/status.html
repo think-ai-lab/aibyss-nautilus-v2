@@ -64,6 +64,23 @@
     .card.status-tool_calling { border-left: 4px solid #7af; background: rgba(122, 170, 255, 0.04); }
     .card.status-raisehand    { border-left: 4px solid #fa5; background: rgba(255, 165, 85, 0.06); }
     .card.status-talking      { border-left: 4px solid #4fc44f; background: rgba(79, 196, 79, 0.04); }
+    /* Phase 0.5-D-d-1: 挙手中の進捗を 2 段階で視覚化 (BG LLM 推論 → 承認待ち)。
+       WHY: ルカが HUD で「approval を出すべきタイミング」を目視で判断できるようにする
+       (= raisehand_ready のグリーンチェックを見てから「〇〇、どうぞ」を発する)。 */
+    .card.status-raisehand_progressing {
+      border-left: 4px solid #fa5;
+      background: rgba(255, 165, 85, 0.06);
+      animation: pulse-progressing 1.6s ease-in-out infinite;
+    }
+    .card.status-raisehand_ready {
+      border-left: 4px solid #5fc;
+      background: rgba(85, 255, 200, 0.06);
+    }
+    /* 進行中の鼓動アニメーション (= 「BG LLM が考えています」感を伝える) */
+    @keyframes pulse-progressing {
+      0%, 100% { background: rgba(255, 165, 85, 0.06); }
+      50%      { background: rgba(255, 165, 85, 0.16); }
+    }
 
     .card-header {
       display: flex;
@@ -90,6 +107,9 @@
     .card.status-tool_calling .status-badge { background: rgba(122, 170, 255, 0.2); color: #7af; }
     .card.status-raisehand    .status-badge { background: rgba(255, 165, 85, 0.25); color: #fa5; }
     .card.status-talking      .status-badge { background: rgba(79, 196, 79, 0.2);   color: #4fc44f; }
+    /* Phase 0.5-D-d-1: 新ステータスのバッジ色 */
+    .card.status-raisehand_progressing .status-badge { background: rgba(255, 165, 85, 0.25); color: #fa5; }
+    .card.status-raisehand_ready       .status-badge { background: rgba(85, 255, 200, 0.25); color: #5fc; }
 
     .card-meta {
       font-size: 13px;
@@ -196,7 +216,14 @@
 
       // 状態クラスを切り替え
       card.className = `card status-${status}`;
-      card.querySelector(".status-badge").textContent = status.toUpperCase();
+      // Phase 0.5-D-d-1: 新ステータスはバッジに記号を添えて視認性向上
+      // (= ルカが HUD を見て「approval を出すタイミング」を瞬時に判断できる)
+      const badgeLabels = {
+        raisehand_progressing: "RH_PROGRESSING…",  // … で「思考中」を示唆
+        raisehand_ready:       "RH_READY ✓",       // ✓ で「準備完了、approval 待ち」
+      };
+      card.querySelector(".status-badge").textContent =
+        badgeLabels[status] || status.toUpperCase();
 
       // metadata 描画 (= Talking 時の pose + text 等)
       const metaEl = document.getElementById(`meta-${slug}`);
