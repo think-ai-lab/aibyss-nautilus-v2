@@ -10,7 +10,12 @@ import "dotenv/config";
 import { createServer, type ServerResponse } from "node:http";
 import { readFileSync } from "node:fs";
 import { createClient } from "redis";
-import { buildHudCaption, buildHudCaptionFromBubble, type EventEnvelope } from "./events.js";
+import {
+  buildHudCaption,
+  buildHudCaptionFromBubble,
+  normalizeBubbleCategory,
+  type EventEnvelope,
+} from "./events.js";
 import { ensureConsumerGroup, publishEvent } from "./bus.js";
 
 const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:6379";
@@ -77,6 +82,16 @@ async function startConsumeLoop(
           }
 
           if (event.type === "bubble.update") {
+            // Phase 0.5-E: bubble 3 系統分離の後方互換 mapping。
+            // L2 が旧 category ("speech" / "handraise") で publish した場合に、
+            // V2 で新名 ("speech_status" / "raisehand") に正規化してから下流に流す。
+            // これにより L2/V2 deploy 順序が乱れた場合でも HUD 表示崩れを防ぐ
+            // (= bubble.html 側でも同等の mapping を実装、二重防衛)。
+            const normalizedCategory = normalizeBubbleCategory(
+              event.payload.category as string | undefined,
+            );
+            event.payload.category = normalizedCategory;
+
             // IR-1: 開発者 HUD 向け hud.caption を生成・publish
             const caption = buildHudCaptionFromBubble(event);
             await publishEvent(pubClient, caption);

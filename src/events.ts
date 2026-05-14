@@ -19,10 +19,49 @@ export interface EventEnvelope {
   links?: string[];
 }
 
+/**
+ * Phase 0.5-E (bubble 3 系統分離) で導入された category 値。
+ * V2 HUD 側で表示エリアを分岐させる。
+ */
+export type BubbleCategory = "speech_status" | "speech_content" | "raisehand";
+
 export interface BubbleUpdatePayload {
   character: string;
   step: string;
   text: string;
+  /** Phase 0.5-E: V2 HUD 側の表示エリア分岐軸。旧 "speech"/"handraise" も受信側で
+   *  normalize される (= 後方互換、normalizeBubbleCategory 参照)。 */
+  category?: BubbleCategory | "speech" | "handraise";
+  /** dispatcher の denied/lapsed は ttl_ms=2000、handraise は ttl_ms=null (永続) */
+  ttl_ms?: number | null;
+}
+
+/**
+ * Phase 0.5-E: bubble.update payload の category を新 category に正規化する。
+ *
+ * 旧名 (= Phase 0.5-A〜D で使われていた "speech" / "handraise") を新名
+ * ("speech_status" / "raisehand") に変換することで、L2/V2 の deploy 順序が
+ * 乱れた場合でも HUD 表示崩れを防ぐ (= 二重防衛、bubble.html 側でも同等の
+ * mapping を実装している)。
+ *
+ * - 未定義 → "speech_status" (default)
+ * - "speech" (旧) → "speech_status"
+ * - "handraise" (旧) → "raisehand"
+ * - 新 3 種類 → そのまま
+ * - 未知 → "speech_status" fallback
+ */
+export function normalizeBubbleCategory(category: string | undefined | null): BubbleCategory {
+  if (!category) return "speech_status";
+  if (category === "speech") return "speech_status";
+  if (category === "handraise") return "raisehand";
+  if (
+    category === "speech_status" ||
+    category === "speech_content" ||
+    category === "raisehand"
+  ) {
+    return category;
+  }
+  return "speech_status";  // unknown future category fallback
 }
 
 export interface TtsDonePayload {
