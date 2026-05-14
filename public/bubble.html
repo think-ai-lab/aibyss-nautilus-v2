@@ -11,13 +11,18 @@
       background: transparent;
       font-family: "BIZ UDPGothic", "Noto Sans JP", "HackGen", sans-serif;
       width: 1600px;
-      height: 400px;
+      /* Phase 0.5-E: 3 つの bubble エリアを縦に並べるため、高さを 3 倍に拡張。
+         OBS シーン側で本ページのソースサイズを 1600x1200 に調整する必要がある。
+         旧 (= bubble 1 つ時代) は 400px、新 (= 3 系統分離) は 1200px (= 3 系統 × 400px)。*/
+      height: 1200px;
       overflow: hidden;
     }
 
-    #bubble {
+    /* Phase 0.5-E: bubble 3 系統分離。
+       それぞれが独立した DOM エリアで表示更新を行う。CSS は共通スタイルを
+       `.bubble-area` クラスでまとめ、bottom 位置のみ category 別に分ける。 */
+    .bubble-area {
       position: absolute;
-      bottom: 24px;
       left: 24px;
       right: 24px;
       background: rgba(0, 0, 0, 0.7);
@@ -28,30 +33,36 @@
       transform: translateY(12px);
       transition: opacity 0.3s ease, transform 0.3s ease;
     }
-    #bubble.visible {
+    .bubble-area.visible {
       opacity: 1;
       transform: translateY(0);
     }
-    #bubble.hiding {
+    .bubble-area.hiding {
       opacity: 0;
       transform: translateY(12px);
       transition: opacity 0.5s ease, transform 0.5s ease;
     }
 
-    #bubble-character {
+    /* 縦並びレイアウト: 最下段に発話内容、中段に状態遷移、最上段に挙手。
+       挙手 bubble が他のエリアの影響を受けず常時最前面 (= ルカ仕様)。 */
+    #bubble-raisehand       { bottom: 824px; }  /* 最上段 (= 挙手) */
+    #bubble-speech-status   { bottom: 424px; }  /* 中段 (= 状態遷移) */
+    #bubble-speech-content  { bottom: 24px;  }  /* 最下段 (= 発話内容、旧位置) */
+
+    .bubble-character {
       font-size: 36px;
       font-weight: 700;
       margin-bottom: 8px;
       color: #ccc;
     }
 
-    #bubble-text {
+    .bubble-text {
       font-size: 52px;
       line-height: 1.5;
       color: #fff;
     }
 
-    #bubble-step {
+    .bubble-step {
       position: absolute;
       top: 28px;
       right: 36px;
@@ -59,127 +70,231 @@
       color: #888;
     }
 
-    /* キャラクター別アクセントカラー */
-    #bubble.char-mimi     { border-left-color: #a06cd5; }
-    #bubble.char-chisame  { border-left-color: #5b9bd5; }
-    #bubble.char-sakura   { border-left-color: #e8d44e; }
-    #bubble.char-octamaid { border-left-color: #4ecdc4; }
-    #bubble.char-ruka     { border-left-color: #e8a04e; }
+    /* キャラクター別アクセントカラー (= 各 bubble エリアで共通適用) */
+    .bubble-area.char-mimi     { border-left-color: #a06cd5; }
+    .bubble-area.char-chisame  { border-left-color: #5b9bd5; }
+    .bubble-area.char-sakura   { border-left-color: #e8d44e; }
+    .bubble-area.char-octamaid { border-left-color: #4ecdc4; }
+    .bubble-area.char-ruka     { border-left-color: #e8a04e; }
 
-    #bubble.char-mimi     #bubble-character { color: #c49de8; }
-    #bubble.char-chisame  #bubble-character { color: #7db4e8; }
-    #bubble.char-sakura   #bubble-character { color: #f0e06e; }
-    #bubble.char-octamaid #bubble-character { color: #6ee8de; }
-    #bubble.char-ruka     #bubble-character { color: #f0c06e; }
+    .bubble-area.char-mimi     .bubble-character { color: #c49de8; }
+    .bubble-area.char-chisame  .bubble-character { color: #7db4e8; }
+    .bubble-area.char-sakura   .bubble-character { color: #f0e06e; }
+    .bubble-area.char-octamaid .bubble-character { color: #6ee8de; }
+    .bubble-area.char-ruka     .bubble-character { color: #f0c06e; }
+
+    /* 挙手 bubble は背景色を少し変えて視覚的に区別 (= 「専用 bubble」感) */
+    #bubble-raisehand {
+      background: rgba(40, 20, 0, 0.75);  /* 暖色寄り */
+    }
   </style>
 </head>
 <body>
 
-  <div id="bubble">
-    <div id="bubble-character"></div>
-    <div id="bubble-text"></div>
-    <div id="bubble-step"></div>
+  <!-- Phase 0.5-E: bubble 3 系統分離 -->
+  <!-- 挙手 bubble: raisehand category、approval/denied/lapsed まで独立 lifecycle -->
+  <div id="bubble-raisehand" class="bubble-area">
+    <div class="bubble-character"></div>
+    <div class="bubble-text"></div>
+    <div class="bubble-step"></div>
+  </div>
+
+  <!-- 状態遷移 bubble: speech_status category、thinking/searching/answering/done -->
+  <div id="bubble-speech-status" class="bubble-area">
+    <div class="bubble-character"></div>
+    <div class="bubble-text"></div>
+    <div class="bubble-step"></div>
+  </div>
+
+  <!-- 発話内容 bubble: speech_content category、speaking 中の chunk text -->
+  <div id="bubble-speech-content" class="bubble-area">
+    <div class="bubble-character"></div>
+    <div class="bubble-text"></div>
+    <div class="bubble-step"></div>
   </div>
 
   <script>
-    const bubbleEl     = document.getElementById("bubble");
-    const characterEl  = document.getElementById("bubble-character");
-    const textEl       = document.getElementById("bubble-text");
-    const stepEl       = document.getElementById("bubble-step");
+    // Phase 0.5-E: bubble 3 系統分離。category 別に独立した DOM 操作と stepping logic
+    // を実装する。各エリアは他の category の影響を受けず、event の publish 順序
+    // 競合があっても表示は category 別エリアで独立保持される (= 旧設計の上書き合戦解消)。
+
+    // 各 bubble エリアの DOM 参照をまとめる。
+    function makeArea(rootId) {
+      const root = document.getElementById(rootId);
+      return {
+        root,
+        character: root.querySelector(".bubble-character"),
+        text:      root.querySelector(".bubble-text"),
+        step:      root.querySelector(".bubble-step"),
+      };
+    }
+
+    const areas = {
+      raisehand:      makeArea("bubble-raisehand"),
+      speech_status:  makeArea("bubble-speech-status"),
+      speech_content: makeArea("bubble-speech-content"),
+    };
 
     const CHARACTER_NAMES = {
-      mimi:     "\u30df\u30df\u30fb\u30aa\u30af\u30bf\u30f4\u30a3\u30a2",
-      chisame:  "\u6ce2\u5fc3\u3061\u3055\u3081",
-      sakura:   "\u516b\u91cd\u7b20\u3055\u304f\u3089",
-      octamaid: "\u30aa\u30af\u30bf\u30e1\u30a4\u30c9",
-      ruka:     "\u5742\u6771\u30eb\u30ab",
+      mimi:     "ミミ・オクタヴィア",
+      chisame:  "波心ちさめ",
+      sakura:   "八重笠さくら",
+      octamaid: "オクタメイド",
+      ruka:     "坂東ルカ",
     };
 
     const STEP_LABELS = {
-      searching: "\u691c\u7d22\u4e2d",
-      thinking:  "\u601d\u8003\u4e2d",
-      answering: "\u5fdc\u7b54\u6e96\u5099",
-      speaking:  "",
-      done:      "",
+      // speech_status 系
+      searching:  "検索中",
+      thinking:   "思考中",
+      answering:  "応答準備",
+      speaking:   "",
+      done:       "",
+      // raisehand 系
+      handraise:  "挙手中",   /* 挙手中 */
+      denied:     "却下",         /* 却下 */
+      lapsed:     "見送り",   /* 見送り */
+      cancelled:  "中止",         /* 中止 */
     };
 
-    const STEP_ORDER = ["thinking", "searching", "answering", "speaking", "done"];
+    // speech_status 内の stepping order (= 同一 trace_id 内で逆方向 step を無視する用)
+    const STATUS_STEP_ORDER = ["thinking", "searching", "answering", "speaking", "done"];
 
-    let currentTraceId = null;
-    let currentStepIdx = -1;
-    let currentStep    = null;  // 現在表示中のステップ (answering 中の進捗ステップ抑制に使用)
-    let safetyTimer    = null;
+    // category 後方互換 mapping (= L2 が旧名で publish した場合のサポート)。
+    // V2 server.ts でも mapping を実装する予定 (= 二重防衛)。
+    function normalizeCategory(category) {
+      if (!category) return "speech_status";
+      if (category === "speech") return "speech_status";   // 旧名 → 新名
+      if (category === "handraise") return "raisehand";    // 旧名 → 新名
+      return category;
+    }
 
-    function showBubble(payload, traceId) {
+    // ─── speech_status bubble (= ステータス遷移) ───
+    // thinking → searching → answering → done の lifecycle。
+    // 同一 trace_id 内で逆方向 step は無視 (= stepping logic 維持)。
+    // 別キャラの answering / speaking は受け入れて自然に切り替わる。
+    let statusTraceId = null;
+    let statusStepIdx = -1;
+    let statusSafetyTimer = null;
+
+    function showBubbleSpeechStatus(payload, traceId) {
       const { character, step, text } = payload;
+      const area = areas.speech_status;
 
-      // 新しい trace_id ならリセット
-      if (traceId !== currentTraceId) {
-        currentTraceId = traceId;
-        currentStepIdx = -1;
-        currentStep    = null;
+      if (traceId !== statusTraceId) {
+        statusTraceId = traceId;
+        statusStepIdx = -1;
       }
 
-      const stepIdx = STEP_ORDER.indexOf(step);
+      const stepIdx = STATUS_STEP_ORDER.indexOf(step);
 
       // done → 非表示
       if (step === "done") {
-        hideBubble();
+        hideBubbleArea(area);
         return;
       }
 
       // pose_change → HUD のみ、bubble 表示不要 (Phase 3: 立ち絵切替通知)
       if (step === "pose_change") return;
 
-      // 発話中 (answering/speaking) のテロップは進捗テロップ (searching/thinking) で
-      // 上書きしない。caller が target に ask_character した直後、target の answering
-      // 表示中に caller の Agent が次のターン (例: 2 人目の ask_character_tool) に
-      // 進んで searching を発行しても、視聴者の耳が target の発話を聞いている間は
-      // 画面上のテロップも target の answering を維持する (Sprint Axis D Block 5)。
-      // 注: 別キャラの answering / speaking / done は受け入れて自然に切り替わる。
-      if (
-        (currentStep === "answering" || currentStep === "speaking") &&
-        (step === "searching" || step === "thinking")
-      ) {
-        return;
-      }
+      // ステップが戻る場合は無視 (= speaking / searching は繰り返し受信 OK)
+      if (step !== "speaking" && step !== "searching" && stepIdx >= 0 && stepIdx <= statusStepIdx) return;
+      statusStepIdx = stepIdx;
 
-      // ステップが戻る場合は無視（同一 trace_id 内）
-      // ただし speaking / searching はチャンクごと・ツールごとに繰り返し受信されるため、
-      // 同等 step も前進扱い (Sprint Axis D Block 3: Agent が複数回ツールを呼ぶため)
-      if (step !== "speaking" && step !== "searching" && stepIdx >= 0 && stepIdx <= currentStepIdx) return;
-      currentStepIdx = stepIdx;
-      currentStep    = step;
+      area.root.className = `bubble-area char-${character}`;
+      area.character.textContent = CHARACTER_NAMES[character] || character;
+      area.text.textContent = text || "";
+      area.step.textContent = STEP_LABELS[step] ?? step;
 
-      // キャラクター別クラス
-      bubbleEl.className = `char-${character}`;
+      area.root.classList.add("visible");
 
-      characterEl.textContent = CHARACTER_NAMES[character] || character;
-      textEl.textContent = text || "";
-      // speaking 等の STEP_LABELS が空文字のステップでは step 名を出さない
-      stepEl.textContent = STEP_LABELS[step] ?? step;
-
-      // 表示
-      bubbleEl.classList.add("visible");
-
-      // 安全弁タイマーリセット
-      // VOICEPEAK 140 字チャンクは最大 ~20 秒 + 最終 5 秒待機 → 30 秒で余裕
-      if (safetyTimer) clearTimeout(safetyTimer);
-      safetyTimer = setTimeout(hideBubble, 30000);
+      if (statusSafetyTimer) clearTimeout(statusSafetyTimer);
+      statusSafetyTimer = setTimeout(() => hideBubbleArea(area), 30000);
     }
 
-    function hideBubble() {
-      if (safetyTimer) { clearTimeout(safetyTimer); safetyTimer = null; }
-      bubbleEl.classList.remove("visible");
-      bubbleEl.classList.add("hiding");
+    // ─── speech_content bubble (= 発話内容) ───
+    // speaking 中のみ更新、chunk text を動的に表示。
+    // ステータス遷移 (= speech_status) の影響を受けない。
+    let contentSafetyTimer = null;
+
+    function showBubbleSpeechContent(payload, traceId) {
+      const { character, step, text } = payload;
+      const area = areas.speech_content;
+
+      // speech_content は speaking step のみ表示 (= 他 step は無視、念のため)
+      if (step !== "speaking") return;
+
+      // text が空文字なら表示更新 skip (= bridge filler 等の「直前テロップ維持」仕様)
+      if (!text) return;
+
+      area.root.className = `bubble-area char-${character}`;
+      area.character.textContent = CHARACTER_NAMES[character] || character;
+      area.text.textContent = text;
+      area.step.textContent = STEP_LABELS[step] ?? step;
+
+      area.root.classList.add("visible");
+
+      if (contentSafetyTimer) clearTimeout(contentSafetyTimer);
+      contentSafetyTimer = setTimeout(() => hideBubbleArea(area), 30000);
+    }
+
+    // ─── raisehand bubble (= 挙手) ───
+    // 独立 lifecycle: handraise → approval (= 表示維持) / denied / lapsed / cancelled で消す。
+    // ttl_ms が指定されていれば自動消去 (= L2 の denied/lapsed は ttl_ms=2000)。
+    let raisehandHideTimer = null;
+
+    function showBubbleRaisehand(payload, traceId) {
+      const { character, step, text } = payload;
+      const ttl_ms = payload.ttl_ms;
+      const area = areas.raisehand;
+
+      area.root.className = `bubble-area char-${character}`;
+      area.character.textContent = CHARACTER_NAMES[character] || character;
+      area.text.textContent = text || "";
+      area.step.textContent = STEP_LABELS[step] ?? step;
+
+      area.root.classList.add("visible");
+
+      if (raisehandHideTimer) clearTimeout(raisehandHideTimer);
+      if (ttl_ms != null) {
+        // denied / lapsed: ttl_ms 後に自動非表示
+        raisehandHideTimer = setTimeout(() => hideBubbleArea(area), ttl_ms);
+      } else {
+        // handraise: approval まで永続 (= 安全弁として 60 秒で非表示)
+        raisehandHideTimer = setTimeout(() => hideBubbleArea(area), 60000);
+      }
+    }
+
+    // ─── 共通: 非表示処理 ───
+    function hideBubbleArea(area) {
+      area.root.classList.remove("visible");
+      area.root.classList.add("hiding");
       setTimeout(() => {
-        bubbleEl.classList.remove("hiding");
-        currentTraceId = null;
-        currentStepIdx = -1;
-        currentStep    = null;
+        area.root.classList.remove("hiding");
       }, 500);
     }
 
+    // ─── ディスパッチ: category 別に振り分け ───
+    function showBubble(payload, traceId) {
+      const category = normalizeCategory(payload.category);
+      switch (category) {
+        case "raisehand":
+          showBubbleRaisehand(payload, traceId);
+          break;
+        case "speech_status":
+          showBubbleSpeechStatus(payload, traceId);
+          break;
+        case "speech_content":
+          showBubbleSpeechContent(payload, traceId);
+          break;
+        default:
+          // 未知 category は speech_status fallback (= 防御的)
+          console.warn("[bubble] unknown category:", category, "→ fallback to speech_status");
+          showBubbleSpeechStatus(payload, traceId);
+      }
+    }
+
+    // ─── SSE 接続 ───
     function connect() {
       const es = new EventSource("/sse");
 
