@@ -30,6 +30,36 @@ const BUBBLE_HTML = readFileSync(new URL("../public/bubble.html", import.meta.ur
 // Phase 0.5-B-α (L2 側で発行): キャラクター状態 dashboard 用 HTML
 const STATUS_HTML = readFileSync(new URL("../public/status.html", import.meta.url), "utf-8");
 
+/**
+ * Phase 0.5-H: bubble を「キャラ × 用途」で 8 sources に分割。
+ *
+ * OBS 側で各 source を独立配置することで、視聴者が「位置 = キャラ」で
+ * 即座に認識できる構造に。raisehand bubble の独立保持は Phase 0.5-E で
+ * 構造的に解消済だが、本 phase でさらに「キャラ立ち絵の隣に bubble を
+ * ピン留め」できる物理レイアウト自由度を獲得する。
+ *
+ * 設計判断 (= ルカ確認済):
+ * - raisehand / status はキャラ固有情報 → キャラ別 source 分割
+ * - speech_content は順次処理 (= 1 ターン 1 キャラ) なので共用 OK、画面下端帯
+ * - octamaid は raisehand しない (= §5.5 C1 設計通り、status のみ)
+ * - ruka 用 bubble なし (= 不要、ルカ自身は配信中の挙手 / 状態表示不要)
+ * - 旧 /bubble / /bubble.html route は物理削除
+ *
+ * bubble.html 単一テンプレートを 8 route 全てで返却し、client-side で
+ * URL pathname を parse して mode + character を決定 (= server-side
+ * HTML injection より XSS 配慮不要 + test 容易性で優位)。
+ */
+const ALLOWED_BUBBLE_ROUTES = new Set<string>([
+  "/bubble/raisehand/mimi",
+  "/bubble/raisehand/chisame",
+  "/bubble/raisehand/sakura",
+  "/bubble/status/mimi",
+  "/bubble/status/chisame",
+  "/bubble/status/sakura",
+  "/bubble/status/octamaid",
+  "/bubble/content",
+]);
+
 // SSE クライアント管理
 const sseClients = new Set<ServerResponse>();
 
@@ -142,7 +172,11 @@ const server = createServer((req, res) => {
     return;
   }
 
-  if (req.url === "/bubble" || req.url === "/bubble.html") {
+  // Phase 0.5-H: bubble の 8 routes (= キャラ × 用途分割)。
+  // 旧 /bubble / /bubble.html は物理削除済 (= ルカが OBS シーンを新 URL に切替前提)。
+  // 全 route で共通 BUBBLE_HTML を返却し、client-side で URL を parse して
+  // mode + character を決定する。
+  if (req.url && ALLOWED_BUBBLE_ROUTES.has(req.url)) {
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     res.end(BUBBLE_HTML);
     return;
