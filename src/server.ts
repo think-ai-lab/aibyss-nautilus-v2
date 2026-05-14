@@ -152,7 +152,10 @@ async function startConsumeLoop(
 
 // ── HTTP サーバ ──────────────────────────────────────────────────
 
-const server = createServer((req, res) => {
+// Phase 0.5-H: server.ts を test 側から import 可能にするため export (= server.routes.test.ts で
+// `.listen(0)` ephemeral port + fetch で 8 routes を検証する設計)。 main() 側は VITEST 環境変数で
+// guard、import 時の Redis 接続副作用を防止。
+export const server = createServer((req, res) => {
   if (req.url === "/sse") {
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
@@ -224,7 +227,12 @@ async function main(): Promise<void> {
   });
 }
 
-main().catch((err) => {
-  console.error("[v2] 起動失敗:", err);
-  process.exit(1);
-});
+// Phase 0.5-H: vitest 実行時は main() を呼ばない (= test から import した際に
+// Redis 接続が走らないようにする副作用 guard)。 vitest は VITEST=true 環境変数を
+// 自動セットするため、process.env.VITEST で判定可能。
+if (!process.env.VITEST) {
+  main().catch((err) => {
+    console.error("[v2] 起動失敗:", err);
+    process.exit(1);
+  });
+}
