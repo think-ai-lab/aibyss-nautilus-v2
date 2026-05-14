@@ -1,0 +1,107 @@
+/**
+ * bubble.test.ts — Phase 0.5-H: bubble.html sanity smoke test
+ *
+ * public/bubble.html の構造的妥当性を文字列マッチで確認する。 status.test.ts と
+ * 同パターン (= readFileSync + string match)。 実ブラウザでの DOM 動作 / SSE
+ * dispatch は E2E 検証範囲のため、本テストでは「mode 切替 + character filter +
+ * 後方互換 mapping の logic が消失していない」ことを保証する軽量 sanity check。
+ *
+ * Phase 0.5-H で導入された設計:
+ * - 8 sources で単一 bubble.html を共有 (= URL pathname parse)
+ * - mode-{raisehand,status,content} + char-<slug> の body class 切替
+ * - mode-content の character bypass (= 全キャラ共用)
+ * - mode-raisehand の ttl_ms ハンドリング (= 既存 Phase 0.5-E 踏襲)
+ */
+
+import { describe, it, expect } from "vitest";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
+const BUBBLE_HTML = readFileSync(
+  fileURLToPath(new URL("../../public/bubble.html", import.meta.url)),
+  "utf-8",
+);
+
+describe("bubble.html (Phase 0.5-H)", () => {
+  it("有効な HTML5 ドキュメント構造を持つ", () => {
+    expect(BUBBLE_HTML).toContain("<!DOCTYPE html>");
+    expect(BUBBLE_HTML).toContain("</html>");
+  });
+
+  it("SSE 接続経路 /sse を持つ (= V2 既存 endpoint と整合)", () => {
+    expect(BUBBLE_HTML).toContain('new EventSource("/sse")');
+  });
+
+  it("URL pathname を parse する logic を含む (= mode + character の決定)", () => {
+    expect(BUBBLE_HTML).toContain("window.location.pathname");
+    expect(BUBBLE_HTML).toContain("const mode = parts[1]");
+    expect(BUBBLE_HTML).toContain("parts[2]");
+  });
+
+  it("mode 切替の 3 種類すべてを dispatch logic で扱う", () => {
+    // handleBubbleUpdate / isForMe で 3 mode を判定する分岐が存在することを確認。
+    // CSS class は `mode-${mode}` テンプレート文字列で動的構築されるため、
+    // literal の文字列存在は dispatch 側の `mode === "..."` で間接確認する。
+    expect(BUBBLE_HTML).toContain('mode === "raisehand"');
+    expect(BUBBLE_HTML).toContain('mode === "status"');
+    expect(BUBBLE_HTML).toContain('mode === "content"');
+  });
+
+  it("character × usage matrix のキャラ slug 5 種類を含む", () => {
+    // CHARACTER_NAMES table に登場する全キャラ (= mimi/chisame/sakura/octamaid/ruka)
+    expect(BUBBLE_HTML).toContain('mimi:');
+    expect(BUBBLE_HTML).toContain('chisame:');
+    expect(BUBBLE_HTML).toContain('sakura:');
+    expect(BUBBLE_HTML).toContain('octamaid:');
+    expect(BUBBLE_HTML).toContain('ruka:');
+  });
+
+  it("category 別判定の 3 値を含む (= raisehand / speech_status / speech_content)", () => {
+    // isForMe() の filter ロジックで mode と category の対応を判定
+    expect(BUBBLE_HTML).toContain('"raisehand"');
+    expect(BUBBLE_HTML).toContain('"speech_status"');
+    expect(BUBBLE_HTML).toContain('"speech_content"');
+  });
+
+  it("後方互換 mapping normalizeCategory を維持 (= 旧 speech/handraise 名対応)", () => {
+    // L2 deploy 順序乱れ時の二重防衛、Phase 0.5-E 設計を継承
+    expect(BUBBLE_HTML).toContain("function normalizeCategory");
+    expect(BUBBLE_HTML).toContain('"speech"');     // 旧名 → "speech_status"
+    expect(BUBBLE_HTML).toContain('"handraise"');  // 旧名 → "raisehand"
+  });
+
+  it("キャラアクセントカラー (.char-*) を 4 主要キャラ分定義", () => {
+    // body.char-* と .bubble-area.char-* の両方で border-left-color を定義
+    // (= raisehand/status は body 固定、content は動的切替)
+    expect(BUBBLE_HTML).toContain("char-mimi");
+    expect(BUBBLE_HTML).toContain("char-chisame");
+    expect(BUBBLE_HTML).toContain("char-sakura");
+    expect(BUBBLE_HTML).toContain("char-octamaid");
+  });
+
+  it("mode-content の character bypass logic を含む (= 全キャラ共用)", () => {
+    // content mode のみ「character は問わず全キャラの speech_content を受信」
+    // 順次処理前提なので衝突原理的になし
+    expect(BUBBLE_HTML).toContain('mode === "content"');
+    // 共用 mode で character ごとにアクセントカラー切替するための CHAR_CLASSES 配列
+    expect(BUBBLE_HTML).toContain("CHAR_CLASSES");
+  });
+
+  it("raisehand mode の ttl_ms ハンドリング + 永続表示 fallback を含む", () => {
+    // dispatcher の denied/lapsed: ttl_ms=2000 → 自動非表示
+    // handraise: ttl_ms=null → approval まで永続 (= 60 秒 safety fallback)
+    expect(BUBBLE_HTML).toContain("ttl_ms");
+    expect(BUBBLE_HTML).toContain("60000");  // safety timer (= 60 秒)
+  });
+
+  it("status mode の stepping logic を維持 (= Phase 0.5-E 既存踏襲)", () => {
+    // thinking → searching → answering → speaking → done の lifecycle、
+    // 同 trace_id 内で逆方向 step は無視する制御
+    expect(BUBBLE_HTML).toContain("STATUS_STEP_ORDER");
+    expect(BUBBLE_HTML).toContain('"thinking"');
+    expect(BUBBLE_HTML).toContain('"searching"');
+    expect(BUBBLE_HTML).toContain('"answering"');
+    expect(BUBBLE_HTML).toContain('"speaking"');
+    expect(BUBBLE_HTML).toContain('"done"');
+  });
+});
