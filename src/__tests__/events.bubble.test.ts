@@ -5,7 +5,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { buildHudCaptionFromBubble } from "../events.js";
+import { buildHudCaptionFromBubble, normalizeBubbleCategory } from "../events.js";
 import { validateEvent } from "../schema.js";
 
 vi.mock("../schema.js", () => ({
@@ -153,5 +153,53 @@ describe("buildHudCaptionFromBubble", () => {
   it("ver が 0.1 である", () => {
     const caption = buildHudCaptionFromBubble(BUBBLE_UPDATE_BASE);
     expect(caption.ver).toBe("0.1");
+  });
+});
+
+/**
+ * Phase 0.5-E: bubble 3 系統分離 — category 正規化のテスト。
+ *
+ * L2 側で publish される bubble.update event の payload.category 値を
+ * V2 側で新名 (speech_status / speech_content / raisehand) に正規化する
+ * normalizeBubbleCategory 関数の動作確認。L2/V2 deploy 順序が乱れた場合の
+ * 後方互換性を保証する (= bubble.html 側でも同等の mapping を実装、二重防衛)。
+ */
+describe("normalizeBubbleCategory (Phase 0.5-E bubble 3 系統分離)", () => {
+  it("undefined → speech_status (= default)", () => {
+    expect(normalizeBubbleCategory(undefined)).toBe("speech_status");
+  });
+
+  it("null → speech_status (= default)", () => {
+    expect(normalizeBubbleCategory(null)).toBe("speech_status");
+  });
+
+  it("空文字 → speech_status (= default)", () => {
+    expect(normalizeBubbleCategory("")).toBe("speech_status");
+  });
+
+  it("旧 \"speech\" → speech_status (= 後方互換)", () => {
+    expect(normalizeBubbleCategory("speech")).toBe("speech_status");
+  });
+
+  it("旧 \"handraise\" → raisehand (= 後方互換、改名)", () => {
+    expect(normalizeBubbleCategory("handraise")).toBe("raisehand");
+  });
+
+  it("新 \"speech_status\" → speech_status (= そのまま)", () => {
+    expect(normalizeBubbleCategory("speech_status")).toBe("speech_status");
+  });
+
+  it("新 \"speech_content\" → speech_content (= そのまま)", () => {
+    expect(normalizeBubbleCategory("speech_content")).toBe("speech_content");
+  });
+
+  it("新 \"raisehand\" → raisehand (= そのまま)", () => {
+    expect(normalizeBubbleCategory("raisehand")).toBe("raisehand");
+  });
+
+  it("未知の category → speech_status fallback (= 防御的)", () => {
+    expect(normalizeBubbleCategory("unknown_future_category")).toBe("speech_status");
+    expect(normalizeBubbleCategory("foo")).toBe("speech_status");
+    expect(normalizeBubbleCategory("123")).toBe("speech_status");
   });
 });
