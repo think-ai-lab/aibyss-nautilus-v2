@@ -139,4 +139,13 @@ describe("bubble.html (Phase 0.5-H)", () => {
     // showRaisehand 内に step === "approved" 分岐があり hideBubble を呼ぶ
     expect(BUBBLE_HTML).toMatch(/step === "approved"[\s\S]*?hideBubble\(\)/);
   });
+
+  // Phase 0.5-K-3: status mode は自キャラの speech_content を受信したら hide する
+  // (= 発話開始 → status は主役を譲る、content bubble に切替)。
+  it("status mode は自キャラの speech_content を受信したら hide する (= Phase 0.5-K-3)", () => {
+    // isForMe: status mode で speech_content も受信 (= 自キャラ限定)
+    expect(BUBBLE_HTML).toMatch(/mode === "status"[\s\S]*?speech_status[\s\S]*?speech_content/);
+    // handleBubbleUpdate: status mode で speech_content event は hideBubble に振り分け
+    expect(BUBBLE_HTML).toMatch(/mode === "status"[\s\S]*?speech_content[\s\S]*?hideBubble\(\)/);
+  });
 });

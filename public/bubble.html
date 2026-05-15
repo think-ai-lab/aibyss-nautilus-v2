@@ -219,7 +219,10 @@
       if (mode === "raisehand") {
         return cat === "raisehand" && payload.character === myCharacter;
       } else if (mode === "status") {
-        return cat === "speech_status" && payload.character === myCharacter;
+        // 自キャラの speech_status (= 通常表示) + speech_content (= Phase 0.5-K-3 で
+        // 受信、発話開始時の hide signal として扱う、handleBubbleUpdate で分岐)
+        return (cat === "speech_status" || cat === "speech_content")
+               && payload.character === myCharacter;
       } else if (mode === "content") {
         // content mode: character は問わず、全キャラの speech_content を受信
         return cat === "speech_content";
@@ -348,10 +351,25 @@
 
     // ─── ディスパッチ: mode で振り分け ───
     function handleBubbleUpdate(payload, traceId) {
-      if (mode === "raisehand") showRaisehand(payload);
-      else if (mode === "status") showStatus(payload, traceId);
-      else if (mode === "content") showContent(payload);
-      else console.warn("[bubble] unknown mode:", mode, "→ 表示なし (= URL parsing 失敗、安全側挙動)");
+      if (mode === "raisehand") {
+        showRaisehand(payload);
+      } else if (mode === "status") {
+        // Phase 0.5-K-3: 自キャラの speech_content (= 発話物理開始) を受信したら
+        // status bubble は引っ込む (= content bubble に主役を譲る、視聴者の認知を
+        // 「ステータス」から「実際の発話内容」にフォーカス)。
+        // 旧設計: status は thinking → answering → ... → done (= 再生完了 + 5 秒後)
+        // までずっと表示、配信中に「応答準備」のラベルが発話中も残って煩雑だった。
+        const cat = normalizeCategory(payload.category);
+        if (cat === "speech_content") {
+          hideBubble();
+        } else {
+          showStatus(payload, traceId);
+        }
+      } else if (mode === "content") {
+        showContent(payload);
+      } else {
+        console.warn("[bubble] unknown mode:", mode, "→ 表示なし (= URL parsing 失敗、安全側挙動)");
+      }
     }
 
     // ─── SSE 接続 ───
