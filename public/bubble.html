@@ -306,8 +306,15 @@
     // ─── raisehand 表示 logic (= ttl_ms 制御、Phase 0.5-E 既存踏襲) ───
     // handraise → approval/denied/lapsed/cancelled の独立 lifecycle。
     // ttl_ms 指定時はそれ優先 (= dispatcher の denied/lapsed は ttl_ms=2000)、
-    // 未指定時は 60 秒 safety (= handraise は approval まで永続表示が原則)。
+    // 未指定時は 10 分 safety (= handraise は approval まで永続表示が原則、L2 lapse
+    // が 300 秒で発火する設計の最終 backstop として L-7 で 60 秒 → 600 秒に延長)。
     let raisehandHideTimer = null;
+    // Phase 0.5-L-7: V2 raisehand safety timeout。 L2 が lapse / denied / cancelled
+    // 等の close event を発行し忘れた場合の最終 backstop。 通常運用 (= L2 正常動作)
+    // では L2_HANDRAISE_LAPSE_SEC (default 300 秒) が先に発火するので本 safety は触らない。
+    // 600 秒 = 10 分は L2 lapse + 余裕 (= 5 分のバッファ) で「ルカが考え込んでる間に
+    // 60 秒 safety で消える」事象 (= run_loop_20260516_065125.log で観察) を解消。
+    const RAISEHAND_SAFETY_MS = 600000;
 
     function showRaisehand(payload) {
       const { character, step, text } = payload;
@@ -321,7 +328,7 @@
       // visible class を外して hiding transition を走らせる (= 0.5 秒 fade out)。
       if (step === "approved") {
         hideBubble();
-        // 既存の hide timer (= handraise の 60 秒 safety) があれば一緒にクリア
+        // 既存の hide timer (= handraise の safety) があれば一緒にクリア
         if (raisehandHideTimer) {
           clearTimeout(raisehandHideTimer);
           raisehandHideTimer = null;
@@ -340,8 +347,8 @@
         // denied / lapsed: ttl_ms 後に自動非表示
         raisehandHideTimer = setTimeout(() => hideBubble(), ttl_ms);
       } else {
-        // handraise: approval まで永続 (= 安全弁として 60 秒で非表示)
-        raisehandHideTimer = setTimeout(() => hideBubble(), 60000);
+        // handraise: approval まで永続 (= 安全弁として 10 分で非表示)
+        raisehandHideTimer = setTimeout(() => hideBubble(), RAISEHAND_SAFETY_MS);
       }
     }
 

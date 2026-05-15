@@ -90,9 +90,12 @@ describe("bubble.html (Phase 0.5-H)", () => {
 
   it("raisehand mode の ttl_ms ハンドリング + 永続表示 fallback を含む", () => {
     // dispatcher の denied/lapsed: ttl_ms=2000 → 自動非表示
-    // handraise: ttl_ms=null → approval まで永続 (= 60 秒 safety fallback)
+    // handraise: ttl_ms=null → approval まで永続 (= 10 分 safety fallback、Phase 0.5-L-7)
+    // 旧 60 秒 (= Phase 0.5-E) では L2 lapse 300 秒より先に発火して raisehand bubble が
+    // 予期せず消える事象が発生したため、L-7 で 600 秒に延長。
     expect(BUBBLE_HTML).toContain("ttl_ms");
-    expect(BUBBLE_HTML).toContain("60000");  // safety timer (= 60 秒)
+    expect(BUBBLE_HTML).toContain("RAISEHAND_SAFETY_MS");  // 定数化
+    expect(BUBBLE_HTML).toContain("600000");  // safety timer (= 10 分、L-7 で 60000 から拡張)
   });
 
   it("status mode の stepping logic を維持 (= Phase 0.5-E 既存踏襲)", () => {
