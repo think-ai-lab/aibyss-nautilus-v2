@@ -145,6 +145,29 @@
     <div class="bubble-step"></div>
   </div>
 
+  <!--
+    Phase 0.5-H DEBUG (再投入 2): sakura raisehand/status が OBS で表示されない事象切り分け用。
+    Cache-Control: no-store (H-5) 適用後なので、OBS source 更新で即時反映されるはず。
+    ルカ確認完了後 (= 表示問題の原因特定後) は revert commit で削除予定。
+  -->
+  <div id="debug-overlay" style="
+    position: fixed;
+    top: 4px;
+    left: 4px;
+    background: rgba(200, 0, 0, 0.85);
+    color: #fff;
+    padding: 6px 10px;
+    font-size: 14px;
+    font-family: monospace;
+    z-index: 99999;
+    line-height: 1.4;
+    border-radius: 4px;
+    max-width: 90vw;
+    white-space: pre;
+    word-break: break-all;
+    pointer-events: none;
+  ">DEBUG init...</div>
+
   <script>
     // Phase 0.5-H: bubble を「キャラ × 用途」で 8 sources に分割。
     //
@@ -337,21 +360,97 @@
       else console.warn("[bubble] unknown mode:", mode, "→ 表示なし (= URL parsing 失敗、安全側挙動)");
     }
 
+    // ─── DEBUG OVERLAY (再投入 2、sakura 切り分け用、確認後 revert 予定) ───
+    const debugEl = document.getElementById('debug-overlay');
+    const debugState = {
+      mode: mode || '(undefined)',
+      myCharacter: myCharacter || '(null)',
+      sse: 'init',
+      eventsReceived: 0,
+      eventsForMe: 0,
+      lastEventType: '-',
+      lastEventCategory: '-',
+      lastEventCharacter: '-',
+      lastEventStep: '-',
+      lastEventTextLen: 0,
+      lastAction: '-',
+      lastActionTime: '-',
+      errors: 0,
+      lastError: '-',
+    };
+
+    function pad2(n) { return String(n).padStart(2, '0'); }
+    function nowStr() {
+      const d = new Date();
+      return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+    }
+
+    function renderDebug() {
+      if (!debugEl) return;
+      const bodyClass = document.body.className || '(empty)';
+      const areaClass = area.root.className || '(empty)';
+      const visible = area.root.classList.contains('visible') ? 'YES' : 'no';
+      const hiding = area.root.classList.contains('hiding') ? 'yes' : 'no';
+      const lines = [
+        `[DEBUG ${nowStr()}]`,
+        `URL: ${window.location.pathname}`,
+        `mode=${debugState.mode}  char=${debugState.myCharacter}`,
+        `body.class=[${bodyClass}]`,
+        `area.class=[${areaClass}]`,
+        `visible=${visible}  hiding=${hiding}`,
+        `SSE: ${debugState.sse}  recv=${debugState.eventsReceived}  forMe=${debugState.eventsForMe}  err=${debugState.errors}`,
+        `last event: type=${debugState.lastEventType} cat=${debugState.lastEventCategory} char=${debugState.lastEventCharacter} step=${debugState.lastEventStep} textLen=${debugState.lastEventTextLen}`,
+        `last action: ${debugState.lastAction} @ ${debugState.lastActionTime}`,
+        debugState.lastError !== '-' ? `last error: ${debugState.lastError}` : '',
+      ].filter(Boolean);
+      debugEl.textContent = lines.join('\n');
+    }
+    renderDebug();
+    setInterval(renderDebug, 500);
+
     // ─── SSE 接続 ───
     function connect() {
       const es = new EventSource("/sse");
+      debugState.sse = 'connecting';
+      renderDebug();
+
+      es.onopen = () => {
+        debugState.sse = 'open';
+        renderDebug();
+      };
 
       es.onmessage = (e) => {
+        debugState.eventsReceived++;
         try {
           const event = JSON.parse(e.data);
-          if (!isForMe(event)) return;
+          debugState.lastEventType = event.type || '-';
+          debugState.lastEventCategory = event.payload?.category || '-';
+          debugState.lastEventCharacter = event.payload?.character || '-';
+          debugState.lastEventStep = event.payload?.step || '-';
+          debugState.lastEventTextLen = (event.payload?.text || '').length;
+
+          if (!isForMe(event)) {
+            debugState.lastAction = 'filtered-out';
+            debugState.lastActionTime = nowStr();
+            renderDebug();
+            return;
+          }
+          debugState.eventsForMe++;
           handleBubbleUpdate(event.payload, event.trace_id);
+          debugState.lastAction = `${mode}-handler-ran`;
+          debugState.lastActionTime = nowStr();
+          renderDebug();
         } catch (err) {
+          debugState.errors++;
+          debugState.lastError = err.message || String(err);
+          renderDebug();
           console.error("[bubble] parse error:", err);
         }
       };
 
       es.onerror = () => {
+        debugState.sse = 'error → retry 3s';
+        renderDebug();
         es.close();
         setTimeout(connect, 3000);
       };
