@@ -192,6 +192,7 @@
       denied:     "却下",
       lapsed:     "見送り",
       cancelled:  "中止",
+      approved:   "",  // Phase 0.5-K: approval は visual label 不要、即 hide される (= showRaisehand 入口で分岐)
     };
 
     // speech_status 内の stepping order (= 同 trace_id 内で逆方向 step を無視)
@@ -303,6 +304,22 @@
     function showRaisehand(payload) {
       const { character, step, text } = payload;
       const ttl_ms = payload.ttl_ms;
+
+      // Phase 0.5-K: approval は raisehand bubble を消すための signal。
+      // 旧 Phase 0.5-E では単一 bubble で「挙手中」→「思考中」と自然遷移していたが、
+      // Phase 0.5-H で raisehand/status が物理分離された結果、approval 時に
+      // raisehand bubble を能動的に消す event が必要になった (= K-1 で L2 dispatcher
+      // 側から step="approved" の bubble.update が発行される)。
+      // visible class を外して hiding transition を走らせる (= 0.5 秒 fade out)。
+      if (step === "approved") {
+        hideBubble();
+        // 既存の hide timer (= handraise の 60 秒 safety) があれば一緒にクリア
+        if (raisehandHideTimer) {
+          clearTimeout(raisehandHideTimer);
+          raisehandHideTimer = null;
+        }
+        return;
+      }
 
       area.character.textContent = CHARACTER_NAMES[character] || character;
       area.text.textContent = text || "";

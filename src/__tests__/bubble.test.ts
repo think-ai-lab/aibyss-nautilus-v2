@@ -129,4 +129,14 @@ describe("bubble.html (Phase 0.5-H)", () => {
     expect(BUBBLE_HTML).toMatch(/body\.mode-content \.bubble-text\s*\{[^}]*font-size:\s*52px/);
     expect(BUBBLE_HTML).toMatch(/body\.mode-content \.bubble-text\s*\{[^}]*line-height:\s*1\.5/);
   });
+
+  // Phase 0.5-K: approval 時に raisehand bubble を能動的に消すロジックが存在することを確認。
+  // L2 側 (dispatcher.py の _approve_after_bg_complete) から step="approved" の
+  // bubble.update が発行される設計に対応する V2 側の hide ハンドラ。
+  it("raisehand mode は step=approved を受信したら即 hide する (= Phase 0.5-K)", () => {
+    // STEP_LABELS に approved が含まれる (= unknown step ではない、明示的に handle)
+    expect(BUBBLE_HTML).toContain("approved:");
+    // showRaisehand 内に step === "approved" 分岐があり hideBubble を呼ぶ
+    expect(BUBBLE_HTML).toMatch(/step === "approved"[\s\S]*?hideBubble\(\)/);
+  });
 });
