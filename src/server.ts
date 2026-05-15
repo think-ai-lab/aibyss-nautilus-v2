@@ -26,9 +26,32 @@ const CONSUMER_NAME = `v2-${process.pid}`;
 
 // public/*.html をサーバ起動時に読み込む
 const INDEX_HTML = readFileSync(new URL("../public/index.html", import.meta.url), "utf-8");
-const BUBBLE_HTML = readFileSync(new URL("../public/bubble.html", import.meta.url), "utf-8");
 // Phase 0.5-B-α (L2 側で発行): キャラクター状態 dashboard 用 HTML
 const STATUS_HTML = readFileSync(new URL("../public/status.html", import.meta.url), "utf-8");
+
+/**
+ * Phase 0.5-H-7: bubble.html に V2 起動時刻を HTML コメントとして注入する。
+ *
+ * OBS CEF cache 問題 (= 2026-05-15/16 で観察) の構造的予防策。 Cache-Control:
+ * no-store (= H-5) は今後の fetch に効く header だが、**既に CEF cache に
+ * 入っているエントリは消えない**ため、bubble.html 更新時に古い HTML が残り
+ * 続ける事象が複数回発生した (= content, sakura raisehand/status, chisame
+ * status 等)。
+ *
+ * 本対策: V2 process が起動するたびに `SERVER_STARTUP_ISO` が変化し、その値が
+ * HTML コメントとして注入されるため、レスポンスのバイト列が必ず異なる。 CEF は
+ * cache mismatch を検出 → 強制的に再 fetch → no-store header を受信 → 以降
+ * cache されない。 つまり「V2 restart で全 OBS source の cache を自動的に
+ * 強制更新」できる構造になる。
+ *
+ * 帯域影響: HTML コメント数十バイト追加のみ、無視可。
+ */
+const SERVER_STARTUP_ISO = new Date().toISOString();
+const BUBBLE_HTML_RAW = readFileSync(new URL("../public/bubble.html", import.meta.url), "utf-8");
+const BUBBLE_HTML = BUBBLE_HTML_RAW.replace(
+  "</body>",
+  `<!-- v2-startup: ${SERVER_STARTUP_ISO} -->\n</body>`,
+);
 
 /**
  * Phase 0.5-H: bubble を「キャラ × 用途」で 8 sources に分割。

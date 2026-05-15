@@ -64,6 +64,15 @@ describe("server bubble routes (Phase 0.5-H)", () => {
     expect(res.headers.get("cache-control")).toBe("no-store");
   });
 
+  // Phase 0.5-H-7: V2 起動時刻を HTML コメントで注入し、V2 restart 時に必ず
+  // CEF cache が invalidate されることを保証する (= H-5 で防げない既存 cache 問題への対策)。
+  it("/bubble/raisehand/mimi → body に v2-startup タイムスタンプ comment が含まれる", async () => {
+    const res = await fetch(`${baseUrl}/bubble/raisehand/mimi`);
+    const body = await res.text();
+    // ISO 8601 形式の startup 時刻が HTML コメントとして埋め込まれている
+    expect(body).toMatch(/<!-- v2-startup: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
+  });
+
   // ─── 旧 endpoint の物理削除確認 (= Phase 0.5-H で /bubble・/bubble.html を削除) ───
   it("旧 /bubble → 404 (= Phase 0.5-H で物理削除済)", async () => {
     const res = await fetch(`${baseUrl}/bubble`);
