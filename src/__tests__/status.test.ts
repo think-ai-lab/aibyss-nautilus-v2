@@ -21,8 +21,9 @@ describe("status.html (Phase 0.5-B-α)", () => {
     expect(STATUS_HTML).toContain("</html>");
   });
 
-  it("SSE 接続経路 /sse を持つ (= V2 既存 endpoint と整合)", () => {
-    expect(STATUS_HTML).toContain('new EventSource("/sse")');
+  it("WebSocket 接続経路 /ws を持つ (= Phase 0.5-L、per-origin 接続上限 6 突破用)", () => {
+    expect(STATUS_HTML).toContain("new WebSocket");
+    expect(STATUS_HTML).toContain("/ws");
   });
 
   it("character.status.update event を解釈する", () => {

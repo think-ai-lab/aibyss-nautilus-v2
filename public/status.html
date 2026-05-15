@@ -259,22 +259,22 @@
       characterStates.set(slug, { status, metadata });
     }
 
-    // ── SSE 接続 ───────────────────────────
+    // ── WebSocket 接続 (= Phase 0.5-L、per-origin 接続上限 6 突破用) ─────────────
+    // bubble.html (= 8 sources) と合算で 9 connections になり SSE では Chromium
+    // 上限 6 を超える。WebSocket は per-origin 255 まで使えるため余裕で全部対応。
+    // reconnect は onclose 起点 (= onerror では double-reconnect 防止のため log のみ)。
     function connect() {
-      const sse = new EventSource("/sse");
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const ws = new WebSocket(`${proto}//${location.host}/ws`);
 
-      sse.onopen = () => {
+      ws.onopen = () => {
         connEl.textContent = "● 接続済み";
         connEl.className = "connected";
       };
 
-      sse.onerror = () => {
-        connEl.textContent = "● 切断 (再接続中...)";
-        connEl.className = "disconnected";
-      };
-
-      sse.onmessage = (msg) => {
+      ws.onmessage = (msg) => {
         try {
+          // WebSocket message は SSE と違い `data: ` framing なしの素 JSON 文字列
           const ev = JSON.parse(msg.data);
           // character.status.update event のみ処理 (= 他 event type は無視)
           if (ev.type !== "character.status.update") return;
@@ -282,8 +282,19 @@
           if (!p.character || !p.status) return;
           updateCard(p.character, p.status, p.metadata || null);
         } catch (err) {
-          console.warn("SSE event parse error:", err);
+          console.warn("WS event parse error:", err);
         }
+      };
+
+      ws.onclose = () => {
+        connEl.textContent = "● 切断 (再接続中...)";
+        connEl.className = "disconnected";
+        setTimeout(connect, 3000);
+      };
+
+      ws.onerror = (e) => {
+        // WS は error 後に必ず close が来るので、reconnect は onclose 専属。
+        console.warn("status WS error:", e);
       };
     }
 
