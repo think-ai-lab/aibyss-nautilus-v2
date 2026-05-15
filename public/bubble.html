@@ -61,9 +61,27 @@
       background: rgba(40, 20, 0, 0.75);
     }
 
-    /* mode-content は長文テロップ向けの padding + line-height 調整。 */
+    /*
+     * Phase 0.5-H-6: content mode のレイアウトを Phase 0.5-E speech_content と同じ
+     * 下端帯スタイルに復元する。 中央寄せ (= 全画面 fill + flexbox) では OBS source
+     * 全体に黒帯が広がり、立ち絵が覆われて視覚的に邪魔だったため。
+     *
+     * - 位置: bottom 24px + left/right 24px の余白を取り、自然サイズで描画
+     * - サイズ: top/width/height auto (= 全画面 fill 解除)、display: block で
+     *   flexbox centering を解除し、内容に応じた自然な高さに
+     * - padding 32px 48px (= Phase 0.5-E と同じ)
+     * - フォントサイズも Phase 0.5-E に完全復元 (character 36px / text 52px /
+     *   line-height 1.5) で、配信中のテロップを大きく読みやすく表示
+     */
     body.mode-content .bubble-area {
-      padding: 16px 48px;
+      top: auto;
+      width: auto;
+      height: auto;
+      bottom: 24px;
+      left: 24px;
+      right: 24px;
+      padding: 32px 48px;
+      display: block;
     }
 
     .bubble-character {
@@ -73,8 +91,8 @@
       color: #ccc;
     }
     body.mode-content .bubble-character {
-      font-size: 22px;
-      margin-bottom: 4px;
+      font-size: 36px;
+      margin-bottom: 8px;
     }
 
     .bubble-text {
@@ -83,8 +101,8 @@
       color: #fff;
     }
     body.mode-content .bubble-text {
-      font-size: 40px;
-      line-height: 1.4;
+      font-size: 52px;
+      line-height: 1.5;
     }
 
     .bubble-step {

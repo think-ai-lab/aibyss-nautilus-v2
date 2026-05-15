@@ -104,4 +104,29 @@ describe("bubble.html (Phase 0.5-H)", () => {
     expect(BUBBLE_HTML).toContain('"speaking"');
     expect(BUBBLE_HTML).toContain('"done"');
   });
+
+  // Phase 0.5-H-6: content mode を Phase 0.5-E 速報 speech_content と同じ下端帯
+  // スタイルに復元 (= 中央寄せだと立ち絵が覆われ、配信品質低下)。
+  it("content mode は下端帯配置 (= bottom: 24px + left/right: 24px、Phase 0.5-E 同等)", () => {
+    expect(BUBBLE_HTML).toContain("bottom: 24px");
+    expect(BUBBLE_HTML).toContain("left: 24px");
+    expect(BUBBLE_HTML).toContain("right: 24px");
+  });
+
+  it("content mode は自然サイズ + flexbox 解除 (= 全画面 fill 解除)", () => {
+    // top/width/height: auto と display: block の指定が含まれる
+    expect(BUBBLE_HTML).toContain("top: auto");
+    expect(BUBBLE_HTML).toContain("width: auto");
+    expect(BUBBLE_HTML).toContain("height: auto");
+    expect(BUBBLE_HTML).toContain("display: block");
+  });
+
+  it("content mode のフォントサイズが Phase 0.5-E に完全復元 (= character 36px / text 52px)", () => {
+    // body.mode-content .bubble-character: 36px
+    // body.mode-content .bubble-text: 52px / line-height 1.5
+    // padding: 32px 48px は raisehand/status 共通の default なので別途確認
+    expect(BUBBLE_HTML).toMatch(/body\.mode-content \.bubble-character\s*\{[^}]*font-size:\s*36px/);
+    expect(BUBBLE_HTML).toMatch(/body\.mode-content \.bubble-text\s*\{[^}]*font-size:\s*52px/);
+    expect(BUBBLE_HTML).toMatch(/body\.mode-content \.bubble-text\s*\{[^}]*line-height:\s*1\.5/);
+  });
 });
