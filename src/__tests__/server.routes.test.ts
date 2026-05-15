@@ -58,6 +58,12 @@ describe("server bubble routes (Phase 0.5-H)", () => {
     expect(body).toContain('class="bubble-area"');
   });
 
+  // Phase 0.5-H-5: OBS CEF cache 問題対策で Cache-Control: no-store 付与済を保証する。
+  it.each(VALID_ROUTES)("%s → Cache-Control: no-store (= OBS CEF cache 無効化)", async (path) => {
+    const res = await fetch(`${baseUrl}${path}`);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+  });
+
   // ─── 旧 endpoint の物理削除確認 (= Phase 0.5-H で /bubble・/bubble.html を削除) ───
   it("旧 /bubble → 404 (= Phase 0.5-H で物理削除済)", async () => {
     const res = await fetch(`${baseUrl}/bubble`);

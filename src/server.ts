@@ -179,8 +179,17 @@ export const server = createServer((req, res) => {
   // 旧 /bubble / /bubble.html は物理削除済 (= ルカが OBS シーンを新 URL に切替前提)。
   // 全 route で共通 BUBBLE_HTML を返却し、client-side で URL を parse して
   // mode + character を決定する。
+  //
+  // Phase 0.5-H-5: Cache-Control: no-store を付与して OBS CEF の HTML cache を
+  // 構造的に無効化する。 2026-05-15 の実走で /bubble/content だけ OBS で表示
+  // されない事象が発生し、debug overlay commit による HTML 変更で cache invalidate
+  // → 正常動作に復帰した経緯から、bubble.html 更新時の自動反映を保証する目的で
+  // 追加。 status / index は cache 許容、bubble だけ no-store。
   if (req.url && ALLOWED_BUBBLE_ROUTES.has(req.url)) {
-    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+    });
     res.end(BUBBLE_HTML);
     return;
   }
