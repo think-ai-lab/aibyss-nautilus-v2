@@ -148,4 +148,13 @@ describe("bubble.html (Phase 0.5-H)", () => {
     // handleBubbleUpdate: status mode で speech_content event は hideBubble に振り分け
     expect(BUBBLE_HTML).toMatch(/mode === "status"[\s\S]*?speech_content[\s\S]*?hideBubble\(\)/);
   });
+
+  // Phase 0.5-K-5: content mode は speech_status done event を hide signal として受信する
+  // (= 発話終了 5 秒後の終了 signal、立ち絵 neutral 戻しと同 timing で content bubble も消える)。
+  it("content mode は speech_status done event を hide signal として扱う (= Phase 0.5-K-5)", () => {
+    // isForMe: content mode で speech_content + speech_status done を受信
+    expect(BUBBLE_HTML).toMatch(/mode === "content"[\s\S]*?speech_content[\s\S]*?speech_status[\s\S]*?"done"/);
+    // handleBubbleUpdate: content mode で speech_status done event は hideBubble に振り分け
+    expect(BUBBLE_HTML).toMatch(/mode === "content"[\s\S]*?speech_status[\s\S]*?"done"[\s\S]*?hideBubble\(\)/);
+  });
 });

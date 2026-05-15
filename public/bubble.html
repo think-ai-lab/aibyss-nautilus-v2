@@ -224,8 +224,13 @@
         return (cat === "speech_status" || cat === "speech_content")
                && payload.character === myCharacter;
       } else if (mode === "content") {
-        // content mode: character は問わず、全キャラの speech_content を受信
-        return cat === "speech_content";
+        // content mode: character は問わず全キャラの speech_content を受信 (= speaking 表示)。
+        // Phase 0.5-K-5: speech_status の done event (= 発話終了から done_delay_seconds 後)
+        // も受信 → content bubble の hide signal として扱う (= 「5 秒余韻 → 立ち絵 neutral +
+        // bubble 消去」を同 timing で起こす)。
+        if (cat === "speech_content") return true;
+        if (cat === "speech_status" && payload.step === "done") return true;
+        return false;
       }
       // 未知 mode (= URL parsing 失敗時の安全側挙動、表示は何もしない)
       return false;
@@ -366,7 +371,15 @@
           showStatus(payload, traceId);
         }
       } else if (mode === "content") {
-        showContent(payload);
+        // Phase 0.5-K-5: speech_status の done event (= 発話終了 5 秒後の終了 signal) は
+        // content bubble の hide trigger として扱う。 status bubble done と同 timing で
+        // 消えるため、立ち絵 neutral 戻し (= K-4-2) と視覚的に同期する。
+        const cat = normalizeCategory(payload.category);
+        if (cat === "speech_status" && payload.step === "done") {
+          hideBubble();
+        } else {
+          showContent(payload);
+        }
       } else {
         console.warn("[bubble] unknown mode:", mode, "→ 表示なし (= URL parsing 失敗、安全側挙動)");
       }
