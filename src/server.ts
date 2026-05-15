@@ -2,7 +2,8 @@
  * server.ts — Nautilus V2 HUD サーバ
  *
  * - GET /        → public/index.html
- * - GET /sse     → SSE (hud.caption イベントをブラウザへプッシュ)
+ * - GET /sse     → SSE (hud.caption イベントをブラウザへプッシュ、Phase 0.5-L で deprecated)
+ * - GET /ws      → WebSocket (= Phase 0.5-L で新規、per-origin 接続上限 6 突破用)
  * - Redis Streams Consumer: tts.done を購読 → hud.caption を生成・publish
  */
 
@@ -10,6 +11,7 @@ import "dotenv/config";
 import { createServer, type ServerResponse } from "node:http";
 import { readFileSync } from "node:fs";
 import { createClient } from "redis";
+import { WebSocketServer, WebSocket as WSClient } from "ws";
 import {
   buildHudCaption,
   buildHudCaptionFromBubble,
@@ -83,13 +85,36 @@ const ALLOWED_BUBBLE_ROUTES = new Set<string>([
   "/bubble/content",
 ]);
 
-// SSE クライアント管理
+// SSE クライアント管理 (= Phase 0.5-L で WebSocket と並行運用、L-5 で削除予定)
 const sseClients = new Set<ServerResponse>();
 
-function broadcast(caption: EventEnvelope): void {
+// Phase 0.5-L: WebSocket クライアント管理。Chromium per-origin HTTP 接続上限 6 が
+// 8 sources で抵触する事象に対し、上限 255 の WebSocket に移行する。L-2 段階では
+// SSE 並行運用、L-3/L-4 で client 側を順次 WS 切替、L-5 で SSE 経路削除予定。
+const wsClients = new Set<WSClient>();
+const wss = new WebSocketServer({ noServer: true });
+wss.on("connection", (ws) => {
+  wsClients.add(ws);
+  ws.on("close", () => wsClients.delete(ws));
+  ws.on("error", () => wsClients.delete(ws));
+});
+
+export function broadcast(caption: EventEnvelope): void {
   const data = JSON.stringify(caption);
+  // SSE 経路 (= L-5 で削除予定)
   for (const res of sseClients) {
     res.write(`data: ${data}\n\n`);
+  }
+  // WebSocket 経路 (= Phase 0.5-L 新規)。 readyState ガード + send try/catch で
+  // broadcast 中の close race を防衛、CLOSING/CLOSED は skip + 例外時は wsClients から
+  // 削除して loop 続行。
+  for (const ws of wsClients) {
+    if (ws.readyState !== WSClient.OPEN) continue;
+    try {
+      ws.send(data);
+    } catch {
+      wsClients.delete(ws);
+    }
   }
 }
 
@@ -228,6 +253,18 @@ export const server = createServer((req, res) => {
 
   res.writeHead(404);
   res.end("Not Found");
+});
+
+// Phase 0.5-L: WebSocket upgrade handling。/ws path のみ受理、それ以外の
+// upgrade request (= 将来 HTTP/2 等) は socket destroy で fd leak 防止。
+server.on("upgrade", (req, socket, head) => {
+  if (req.url !== "/ws") {
+    socket.destroy();
+    return;
+  }
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    wss.emit("connection", ws, req);
+  });
 });
 
 // ── 起動 ─────────────────────────────────────────────────────────
