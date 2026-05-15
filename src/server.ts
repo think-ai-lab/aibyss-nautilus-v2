@@ -2,13 +2,13 @@
  * server.ts — Nautilus V2 HUD サーバ
  *
  * - GET /        → public/index.html
- * - GET /sse     → SSE (hud.caption イベントをブラウザへプッシュ、Phase 0.5-L で deprecated)
- * - GET /ws      → WebSocket (= Phase 0.5-L で新規、per-origin 接続上限 6 突破用)
+ * - GET /ws      → WebSocket (= Phase 0.5-L、per-origin 接続上限 6 突破用、
+ *                  bubble.html + status.html の両方が接続)
  * - Redis Streams Consumer: tts.done を購読 → hud.caption を生成・publish
  */
 
 import "dotenv/config";
-import { createServer, type ServerResponse } from "node:http";
+import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import { createClient } from "redis";
 import { WebSocketServer, WebSocket as WSClient } from "ws";
@@ -85,12 +85,9 @@ const ALLOWED_BUBBLE_ROUTES = new Set<string>([
   "/bubble/content",
 ]);
 
-// SSE クライアント管理 (= Phase 0.5-L で WebSocket と並行運用、L-5 で削除予定)
-const sseClients = new Set<ServerResponse>();
-
 // Phase 0.5-L: WebSocket クライアント管理。Chromium per-origin HTTP 接続上限 6 が
-// 8 sources で抵触する事象に対し、上限 255 の WebSocket に移行する。L-2 段階では
-// SSE 並行運用、L-3/L-4 で client 側を順次 WS 切替、L-5 で SSE 経路削除予定。
+// 8 sources で抵触する事象 (= 旧 SSE 設計) に対し、上限 255 の WebSocket に移行。
+// L-5 で旧 SSE 経路 + sseClients を物理削除済 (= bubble.html / status.html とも WS 化)。
 const wsClients = new Set<WSClient>();
 const wss = new WebSocketServer({ noServer: true });
 wss.on("connection", (ws) => {
@@ -101,13 +98,9 @@ wss.on("connection", (ws) => {
 
 export function broadcast(caption: EventEnvelope): void {
   const data = JSON.stringify(caption);
-  // SSE 経路 (= L-5 で削除予定)
-  for (const res of sseClients) {
-    res.write(`data: ${data}\n\n`);
-  }
-  // WebSocket 経路 (= Phase 0.5-L 新規)。 readyState ガード + send try/catch で
-  // broadcast 中の close race を防衛、CLOSING/CLOSED は skip + 例外時は wsClients から
-  // 削除して loop 続行。
+  // WebSocket 経路 (= Phase 0.5-L 唯一の broadcast 経路)。 readyState ガード +
+  // send try/catch で broadcast 中の close race を防衛、CLOSING/CLOSED は skip +
+  // 例外時は wsClients から削除して loop 続行。
   for (const ws of wsClients) {
     if (ws.readyState !== WSClient.OPEN) continue;
     try {
@@ -204,18 +197,8 @@ async function startConsumeLoop(
 // `.listen(0)` ephemeral port + fetch で 8 routes を検証する設計)。 main() 側は VITEST 環境変数で
 // guard、import 時の Redis 接続副作用を防止。
 export const server = createServer((req, res) => {
-  if (req.url === "/sse") {
-    res.writeHead(200, {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
-      "Connection": "keep-alive",
-      "X-Accel-Buffering": "no",
-    });
-    res.write("retry: 3000\n\n");
-    sseClients.add(res);
-    req.on("close", () => sseClients.delete(res));
-    return;
-  }
+  // Phase 0.5-L: 旧 /sse 経路は物理削除 (= L-5)、WebSocket /ws に統合。
+  // upgrade handler が /ws を受理する、通常 GET では到達不可。
 
   if (req.url === "/" || req.url === "/index.html") {
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
