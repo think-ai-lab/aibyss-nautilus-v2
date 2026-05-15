@@ -28,8 +28,9 @@ describe("bubble.html (Phase 0.5-H)", () => {
     expect(BUBBLE_HTML).toContain("</html>");
   });
 
-  it("SSE 接続経路 /sse を持つ (= V2 既存 endpoint と整合)", () => {
-    expect(BUBBLE_HTML).toContain('new EventSource("/sse")');
+  it("WebSocket 接続経路 /ws を持つ (= Phase 0.5-L、per-origin 接続上限 6 突破用)", () => {
+    expect(BUBBLE_HTML).toContain("new WebSocket");
+    expect(BUBBLE_HTML).toContain("/ws");
   });
 
   it("URL pathname を parse する logic を含む (= mode + character の決定)", () => {
