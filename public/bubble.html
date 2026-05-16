@@ -7,120 +7,251 @@
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
 
+    /*
+     * Phase 0.5-H: 単一 bubble.html を 8 sources で共有。
+     *
+     * OBS browser source サイズで物理レイアウトを決定する設計のため、
+     * body は 100vw / 100vh で source サイズに自動追従する。
+     * mode-{raisehand,status,content} class で表示ロジック + 背景色を切替。
+     * char-<slug> class でアクセントカラーを切替 (= body 直下 or .bubble-area)。
+     *
+     * 想定 OBS source サイズ:
+     * - raisehand / status: 300x200 (= 立ち絵の隣)
+     * - content: 1600x200 (= 画面下端帯、長文向け)
+     */
     body {
       background: transparent;
       font-family: "BIZ UDPGothic", "Noto Sans JP", "HackGen", sans-serif;
-      width: 1600px;
-      height: 400px;
+      width: 100vw;
+      height: 100vh;
       overflow: hidden;
     }
 
-    #bubble {
+    /* 単一 bubble area の共通スタイル。OBS source サイズいっぱいに描画。 */
+    .bubble-area {
       position: absolute;
-      bottom: 24px;
-      left: 24px;
-      right: 24px;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
       background: rgba(0, 0, 0, 0.7);
       border-radius: 24px;
-      padding: 32px 48px;
+      padding: 24px 36px;
       border-left: 10px solid #888;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
       opacity: 0;
       transform: translateY(12px);
       transition: opacity 0.3s ease, transform 0.3s ease;
     }
-    #bubble.visible {
+    .bubble-area.visible {
       opacity: 1;
       transform: translateY(0);
     }
-    #bubble.hiding {
+    .bubble-area.hiding {
       opacity: 0;
       transform: translateY(12px);
       transition: opacity 0.5s ease, transform 0.5s ease;
     }
 
-    #bubble-character {
-      font-size: 36px;
+    /* mode 別の背景色。raisehand は暖色寄りで視覚的に区別 (= 「専用 bubble」感)。
+       status / content は中性背景 (= .bubble-area default を継承)。 */
+    body.mode-raisehand .bubble-area {
+      background: rgba(40, 20, 0, 0.75);
+    }
+
+    /*
+     * Phase 0.5-H-6: content mode のレイアウトを Phase 0.5-E speech_content と同じ
+     * 下端帯スタイルに復元する。 中央寄せ (= 全画面 fill + flexbox) では OBS source
+     * 全体に黒帯が広がり、立ち絵が覆われて視覚的に邪魔だったため。
+     *
+     * - 位置: bottom 24px + left/right 24px の余白を取り、自然サイズで描画
+     * - サイズ: top/width/height auto (= 全画面 fill 解除)、display: block で
+     *   flexbox centering を解除し、内容に応じた自然な高さに
+     * - padding 32px 48px (= Phase 0.5-E と同じ)
+     * - フォントサイズも Phase 0.5-E に完全復元 (character 36px / text 52px /
+     *   line-height 1.5) で、配信中のテロップを大きく読みやすく表示
+     */
+    body.mode-content .bubble-area {
+      top: auto;
+      width: auto;
+      height: auto;
+      bottom: 24px;
+      left: 24px;
+      right: 24px;
+      padding: 32px 48px;
+      display: block;
+    }
+
+    .bubble-character {
+      font-size: 28px;
       font-weight: 700;
-      margin-bottom: 8px;
+      margin-bottom: 6px;
       color: #ccc;
     }
+    body.mode-content .bubble-character {
+      font-size: 36px;
+      margin-bottom: 8px;
+    }
 
-    #bubble-text {
-      font-size: 52px;
-      line-height: 1.5;
+    .bubble-text {
+      font-size: 36px;
+      line-height: 1.4;
       color: #fff;
     }
-
-    #bubble-step {
-      position: absolute;
-      top: 28px;
-      right: 36px;
-      font-size: 32px;
-      color: #888;
+    body.mode-content .bubble-text {
+      font-size: 52px;
+      line-height: 1.5;
     }
 
-    /* キャラクター別アクセントカラー */
-    #bubble.char-mimi     { border-left-color: #a06cd5; }
-    #bubble.char-chisame  { border-left-color: #5b9bd5; }
-    #bubble.char-sakura   { border-left-color: #e8d44e; }
-    #bubble.char-octamaid { border-left-color: #4ecdc4; }
-    #bubble.char-ruka     { border-left-color: #e8a04e; }
+    .bubble-step {
+      position: absolute;
+      top: 12px;
+      right: 18px;
+      font-size: 22px;
+      color: #888;
+    }
+    /* mode-content では step ラベル不要 (= 発話中の chunk text のみが意味ある情報) */
+    body.mode-content .bubble-step {
+      display: none;
+    }
 
-    #bubble.char-mimi     #bubble-character { color: #c49de8; }
-    #bubble.char-chisame  #bubble-character { color: #7db4e8; }
-    #bubble.char-sakura   #bubble-character { color: #f0e06e; }
-    #bubble.char-octamaid #bubble-character { color: #6ee8de; }
-    #bubble.char-ruka     #bubble-character { color: #f0c06e; }
+    /*
+     * キャラ別アクセントカラー (= 既存 Phase 0.5-E 設計を継承)。
+     * raisehand / status mode: body.char-<slug> で固定 (= URL から決まる)。
+     * content mode: .bubble-area.char-<slug> で動的切替 (= event ごとに更新)。
+     * 両者で同色になるよう 2 種類のセレクタで等価に定義。
+     */
+    body.char-mimi     .bubble-area, .bubble-area.char-mimi     { border-left-color: #a06cd5; }
+    body.char-chisame  .bubble-area, .bubble-area.char-chisame  { border-left-color: #5b9bd5; }
+    body.char-sakura   .bubble-area, .bubble-area.char-sakura   { border-left-color: #e8d44e; }
+    body.char-octamaid .bubble-area, .bubble-area.char-octamaid { border-left-color: #4ecdc4; }
+    body.char-ruka     .bubble-area, .bubble-area.char-ruka     { border-left-color: #e8a04e; }
+
+    body.char-mimi     .bubble-character, .bubble-area.char-mimi     .bubble-character { color: #c49de8; }
+    body.char-chisame  .bubble-character, .bubble-area.char-chisame  .bubble-character { color: #7db4e8; }
+    body.char-sakura   .bubble-character, .bubble-area.char-sakura   .bubble-character { color: #f0e06e; }
+    body.char-octamaid .bubble-character, .bubble-area.char-octamaid .bubble-character { color: #6ee8de; }
+    body.char-ruka     .bubble-character, .bubble-area.char-ruka     .bubble-character { color: #f0c06e; }
   </style>
 </head>
 <body>
 
-  <div id="bubble">
-    <div id="bubble-character"></div>
-    <div id="bubble-text"></div>
-    <div id="bubble-step"></div>
+  <!-- Phase 0.5-H: 単一 bubble area。URL pathname から決まる mode + character に応じて表示切替。 -->
+  <div class="bubble-area">
+    <div class="bubble-character"></div>
+    <div class="bubble-text"></div>
+    <div class="bubble-step"></div>
   </div>
 
   <script>
-    const bubbleEl     = document.getElementById("bubble");
-    const characterEl  = document.getElementById("bubble-character");
-    const textEl       = document.getElementById("bubble-text");
-    const stepEl       = document.getElementById("bubble-step");
+    // Phase 0.5-H: bubble を「キャラ × 用途」で 8 sources に分割。
+    //
+    // URL 構造:
+    //   /bubble/raisehand/<char>  → raisehand bubble (mimi/chisame/sakura)
+    //   /bubble/status/<char>     → status bubble (mimi/chisame/sakura/octamaid)
+    //   /bubble/content           → content bubble (全キャラ共用、character bypass)
+    //
+    // server.ts の ALLOWED_BUBBLE_ROUTES (= 8 個固定) で routing 制御済、
+    // ここでは validation 不要。 ただし未知 mode は console.warn で安全側挙動。
+
+    const parts = window.location.pathname.split('/').filter(Boolean);
+    // parts[0] = "bubble", parts[1] = mode, parts[2] = character (content では undefined)
+    const mode = parts[1];
+    const myCharacter = parts[2] || null;
+
+    document.body.classList.add(`mode-${mode}`);
+    if (myCharacter) document.body.classList.add(`char-${myCharacter}`);
+
+    // 単一 bubble area の DOM 参照
+    const area = {
+      root: document.querySelector('.bubble-area'),
+      character: document.querySelector('.bubble-character'),
+      text: document.querySelector('.bubble-text'),
+      step: document.querySelector('.bubble-step'),
+    };
 
     const CHARACTER_NAMES = {
-      mimi:     "\u30df\u30df\u30fb\u30aa\u30af\u30bf\u30f4\u30a3\u30a2",
-      chisame:  "\u6ce2\u5fc3\u3061\u3055\u3081",
-      sakura:   "\u516b\u91cd\u7b20\u3055\u304f\u3089",
-      octamaid: "\u30aa\u30af\u30bf\u30e1\u30a4\u30c9",
-      ruka:     "\u5742\u6771\u30eb\u30ab",
+      mimi:     "ミミ・オクタヴィア",
+      chisame:  "波心ちさめ",
+      sakura:   "八重笠さくら",
+      octamaid: "オクタメイド",
+      ruka:     "坂東ルカ",
     };
 
     const STEP_LABELS = {
-      searching: "\u691c\u7d22\u4e2d",
-      thinking:  "\u601d\u8003\u4e2d",
-      answering: "\u5fdc\u7b54\u6e96\u5099",
-      speaking:  "",
-      done:      "",
+      // speech_status 系
+      searching:  "検索中",
+      thinking:   "思考中",
+      answering:  "応答準備",
+      speaking:   "",
+      done:       "",
+      // raisehand 系
+      handraise:  "挙手中",
+      denied:     "却下",
+      lapsed:     "見送り",
+      cancelled:  "中止",
+      approved:   "",  // Phase 0.5-K: approval は visual label 不要、即 hide される (= showRaisehand 入口で分岐)
     };
 
-    const STEP_ORDER = ["thinking", "searching", "answering", "speaking", "done"];
+    // speech_status 内の stepping order (= 同 trace_id 内で逆方向 step を無視)
+    const STATUS_STEP_ORDER = ["thinking", "searching", "answering", "speaking", "done"];
 
-    let currentTraceId = null;
-    let currentStepIdx = -1;
-    let currentStep    = null;  // 現在表示中のステップ (answering 中の進捗ステップ抑制に使用)
-    let safetyTimer    = null;
+    // category 後方互換 mapping (= L2 が旧名で publish した場合のサポート)。
+    // server.ts (= events.ts normalizeBubbleCategory) でも mapping 済、二重防衛。
+    // Phase 0.5-E 設計を継承。
+    function normalizeCategory(category) {
+      if (!category) return "speech_status";
+      if (category === "speech") return "speech_status";       // 旧名 → 新名
+      if (category === "handraise") return "raisehand";        // 旧名 → 新名
+      return category;
+    }
 
-    function showBubble(payload, traceId) {
+    // ─── 「自分宛 event か」判定 (= URL mode + character に基づく filter) ───
+    // mode-content のみ character bypass で全キャラ受信 (= 順次処理前提)、
+    // 他 mode は character match 必須。
+    function isForMe(event) {
+      if (event.type !== "bubble.update") return false;
+      const payload = event.payload;
+      const cat = normalizeCategory(payload.category);
+
+      if (mode === "raisehand") {
+        return cat === "raisehand" && payload.character === myCharacter;
+      } else if (mode === "status") {
+        // 自キャラの speech_status (= 通常表示) + speech_content (= Phase 0.5-K-3 で
+        // 受信、発話開始時の hide signal として扱う、handleBubbleUpdate で分岐)
+        return (cat === "speech_status" || cat === "speech_content")
+               && payload.character === myCharacter;
+      } else if (mode === "content") {
+        // content mode: character は問わず全キャラの speech_content を受信 (= speaking 表示)。
+        // Phase 0.5-K-5: speech_status の done event (= 発話終了から done_delay_seconds 後)
+        // も受信 → content bubble の hide signal として扱う (= 「5 秒余韻 → 立ち絵 neutral +
+        // bubble 消去」を同 timing で起こす)。
+        if (cat === "speech_content") return true;
+        if (cat === "speech_status" && payload.step === "done") return true;
+        return false;
+      }
+      // 未知 mode (= URL parsing 失敗時の安全側挙動、表示は何もしない)
+      return false;
+    }
+
+    // ─── speech_status 表示 logic (= stepping 維持、Phase 0.5-E 既存踏襲) ───
+    // thinking → searching → answering → done の lifecycle。
+    // 同 trace_id 内で逆方向 step は無視。
+    let statusTraceId = null;
+    let statusStepIdx = -1;
+    let statusSafetyTimer = null;
+
+    function showStatus(payload, traceId) {
       const { character, step, text } = payload;
 
-      // 新しい trace_id ならリセット
-      if (traceId !== currentTraceId) {
-        currentTraceId = traceId;
-        currentStepIdx = -1;
-        currentStep    = null;
+      if (traceId !== statusTraceId) {
+        statusTraceId = traceId;
+        statusStepIdx = -1;
       }
 
-      const stepIdx = STEP_ORDER.indexOf(step);
+      const stepIdx = STATUS_STEP_ORDER.indexOf(step);
 
       // done → 非表示
       if (step === "done") {
@@ -128,79 +259,171 @@
         return;
       }
 
-      // pose_change → HUD のみ、bubble 表示不要 (Phase 3: 立ち絵切替通知)
+      // pose_change → HUD のみ、bubble 表示不要 (= Phase 3 立ち絵切替通知)
       if (step === "pose_change") return;
 
-      // 発話中 (answering/speaking) のテロップは進捗テロップ (searching/thinking) で
-      // 上書きしない。caller が target に ask_character した直後、target の answering
-      // 表示中に caller の Agent が次のターン (例: 2 人目の ask_character_tool) に
-      // 進んで searching を発行しても、視聴者の耳が target の発話を聞いている間は
-      // 画面上のテロップも target の answering を維持する (Sprint Axis D Block 5)。
-      // 注: 別キャラの answering / speaking / done は受け入れて自然に切り替わる。
-      if (
-        (currentStep === "answering" || currentStep === "speaking") &&
-        (step === "searching" || step === "thinking")
-      ) {
+      // 逆方向 step は無視 (speaking / searching は繰り返し受信 OK)
+      if (step !== "speaking" && step !== "searching" && stepIdx >= 0 && stepIdx <= statusStepIdx) return;
+      statusStepIdx = stepIdx;
+
+      area.character.textContent = CHARACTER_NAMES[character] || character;
+      area.text.textContent = text || "";
+      area.step.textContent = STEP_LABELS[step] ?? step;
+
+      area.root.classList.add("visible");
+
+      if (statusSafetyTimer) clearTimeout(statusSafetyTimer);
+      statusSafetyTimer = setTimeout(() => hideBubble(), 30000);
+    }
+
+    // ─── speech_content 表示 logic (= speaking 中の chunk text 更新) ───
+    // content mode は character bypass のため、event ごとにアクセントカラーを動的切替。
+    let contentSafetyTimer = null;
+    const CHAR_CLASSES = ["char-mimi", "char-chisame", "char-sakura", "char-octamaid", "char-ruka"];
+
+    function showContent(payload) {
+      const { character, step, text } = payload;
+
+      // content は speaking step のみ表示 (= 他 step は無視、念のため)
+      if (step !== "speaking") return;
+
+      // text 空文字なら表示更新 skip (= bridge filler 等の「直前テロップ維持」仕様)
+      if (!text) return;
+
+      // 共用 mode で character ごとにアクセントカラーを動的切替
+      CHAR_CLASSES.forEach(c => area.root.classList.remove(c));
+      area.root.classList.add(`char-${character}`);
+      area.character.textContent = CHARACTER_NAMES[character] || character;
+      area.text.textContent = text;
+      area.step.textContent = "";  // content では step ラベル不要
+
+      area.root.classList.add("visible");
+
+      if (contentSafetyTimer) clearTimeout(contentSafetyTimer);
+      contentSafetyTimer = setTimeout(() => hideBubble(), 30000);
+    }
+
+    // ─── raisehand 表示 logic (= ttl_ms 制御、Phase 0.5-E 既存踏襲) ───
+    // handraise → approval/denied/lapsed/cancelled の独立 lifecycle。
+    // ttl_ms 指定時はそれ優先 (= dispatcher の denied/lapsed は ttl_ms=2000)、
+    // 未指定時は 10 分 safety (= handraise は approval まで永続表示が原則、L2 lapse
+    // が 300 秒で発火する設計の最終 backstop として L-7 で 60 秒 → 600 秒に延長)。
+    let raisehandHideTimer = null;
+    // Phase 0.5-L-7: V2 raisehand safety timeout。 L2 が lapse / denied / cancelled
+    // 等の close event を発行し忘れた場合の最終 backstop。 通常運用 (= L2 正常動作)
+    // では L2_HANDRAISE_LAPSE_SEC (default 300 秒) が先に発火するので本 safety は触らない。
+    // 600 秒 = 10 分は L2 lapse + 余裕 (= 5 分のバッファ) で「ルカが考え込んでる間に
+    // 60 秒 safety で消える」事象 (= run_loop_20260516_065125.log で観察) を解消。
+    const RAISEHAND_SAFETY_MS = 600000;
+
+    function showRaisehand(payload) {
+      const { character, step, text } = payload;
+      const ttl_ms = payload.ttl_ms;
+
+      // Phase 0.5-K: approval は raisehand bubble を消すための signal。
+      // 旧 Phase 0.5-E では単一 bubble で「挙手中」→「思考中」と自然遷移していたが、
+      // Phase 0.5-H で raisehand/status が物理分離された結果、approval 時に
+      // raisehand bubble を能動的に消す event が必要になった (= K-1 で L2 dispatcher
+      // 側から step="approved" の bubble.update が発行される)。
+      // visible class を外して hiding transition を走らせる (= 0.5 秒 fade out)。
+      if (step === "approved") {
+        hideBubble();
+        // 既存の hide timer (= handraise の safety) があれば一緒にクリア
+        if (raisehandHideTimer) {
+          clearTimeout(raisehandHideTimer);
+          raisehandHideTimer = null;
+        }
         return;
       }
 
-      // ステップが戻る場合は無視（同一 trace_id 内）
-      // ただし speaking / searching はチャンクごと・ツールごとに繰り返し受信されるため、
-      // 同等 step も前進扱い (Sprint Axis D Block 3: Agent が複数回ツールを呼ぶため)
-      if (step !== "speaking" && step !== "searching" && stepIdx >= 0 && stepIdx <= currentStepIdx) return;
-      currentStepIdx = stepIdx;
-      currentStep    = step;
+      area.character.textContent = CHARACTER_NAMES[character] || character;
+      area.text.textContent = text || "";
+      area.step.textContent = STEP_LABELS[step] ?? step;
 
-      // キャラクター別クラス
-      bubbleEl.className = `char-${character}`;
+      area.root.classList.add("visible");
 
-      characterEl.textContent = CHARACTER_NAMES[character] || character;
-      textEl.textContent = text || "";
-      // speaking 等の STEP_LABELS が空文字のステップでは step 名を出さない
-      stepEl.textContent = STEP_LABELS[step] ?? step;
-
-      // 表示
-      bubbleEl.classList.add("visible");
-
-      // 安全弁タイマーリセット
-      // VOICEPEAK 140 字チャンクは最大 ~20 秒 + 最終 5 秒待機 → 30 秒で余裕
-      if (safetyTimer) clearTimeout(safetyTimer);
-      safetyTimer = setTimeout(hideBubble, 30000);
+      if (raisehandHideTimer) clearTimeout(raisehandHideTimer);
+      if (ttl_ms != null) {
+        // denied / lapsed: ttl_ms 後に自動非表示
+        raisehandHideTimer = setTimeout(() => hideBubble(), ttl_ms);
+      } else {
+        // handraise: approval まで永続 (= 安全弁として 10 分で非表示)
+        raisehandHideTimer = setTimeout(() => hideBubble(), RAISEHAND_SAFETY_MS);
+      }
     }
 
+    // ─── 共通: 非表示処理 ───
     function hideBubble() {
-      if (safetyTimer) { clearTimeout(safetyTimer); safetyTimer = null; }
-      bubbleEl.classList.remove("visible");
-      bubbleEl.classList.add("hiding");
+      area.root.classList.remove("visible");
+      area.root.classList.add("hiding");
       setTimeout(() => {
-        bubbleEl.classList.remove("hiding");
-        currentTraceId = null;
-        currentStepIdx = -1;
-        currentStep    = null;
+        area.root.classList.remove("hiding");
       }, 500);
     }
 
-    function connect() {
-      const es = new EventSource("/sse");
+    // ─── ディスパッチ: mode で振り分け ───
+    function handleBubbleUpdate(payload, traceId) {
+      if (mode === "raisehand") {
+        showRaisehand(payload);
+      } else if (mode === "status") {
+        // Phase 0.5-K-3: 自キャラの speech_content (= 発話物理開始) を受信したら
+        // status bubble は引っ込む (= content bubble に主役を譲る、視聴者の認知を
+        // 「ステータス」から「実際の発話内容」にフォーカス)。
+        // 旧設計: status は thinking → answering → ... → done (= 再生完了 + 5 秒後)
+        // までずっと表示、配信中に「応答準備」のラベルが発話中も残って煩雑だった。
+        const cat = normalizeCategory(payload.category);
+        if (cat === "speech_content") {
+          hideBubble();
+        } else {
+          showStatus(payload, traceId);
+        }
+      } else if (mode === "content") {
+        // Phase 0.5-K-5: speech_status の done event (= 発話終了 5 秒後の終了 signal) は
+        // content bubble の hide trigger として扱う。 status bubble done と同 timing で
+        // 消えるため、立ち絵 neutral 戻し (= K-4-2) と視覚的に同期する。
+        const cat = normalizeCategory(payload.category);
+        if (cat === "speech_status" && payload.step === "done") {
+          hideBubble();
+        } else {
+          showContent(payload);
+        }
+      } else {
+        console.warn("[bubble] unknown mode:", mode, "→ 表示なし (= URL parsing 失敗、安全側挙動)");
+      }
+    }
 
-      es.onmessage = (e) => {
+    // ─── WebSocket 接続 (= Phase 0.5-L、per-origin 接続上限 6 突破用) ───
+    // Chromium の HTTP per-origin 上限 6 に対し、WebSocket は 255 まで使えるため
+    // OBS 8 sources 同時動作を構造的に保証する (= Phase 0.5-H 設計の完全機能化)。
+    // reconnect は onclose 起点 (= onerror では行わない、double-reconnect 防止)。
+    function connect() {
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const ws = new WebSocket(`${proto}//${location.host}/ws`);
+
+      ws.onopen = () => {
+        // 接続確立 (= log のみ、表示更新なし)
+      };
+
+      ws.onmessage = (e) => {
         try {
+          // WebSocket message は SSE と違い `data: ` framing なしの素 JSON 文字列
           const event = JSON.parse(e.data);
-          if (event.type === "bubble.update") {
-            showBubble(event.payload, event.trace_id);
-          }
-          // tts.done による非表示は削除
-          // (Sprint Axis D Block 1: 最終チャンク再生完了 + 5 秒後に
-          //  run_loop が bubble.update step=done を発行するため、
-          //  tts.done 時点で消すと 5 秒の残余表示が阻害される)
+          if (!isForMe(event)) return;
+          handleBubbleUpdate(event.payload, event.trace_id);
         } catch (err) {
           console.error("[bubble] parse error:", err);
         }
       };
 
-      es.onerror = () => {
-        es.close();
+      ws.onclose = () => {
+        // close 後に 3 秒待って reconnect (= server 再起動 / network 切断後の自動復帰)
         setTimeout(connect, 3000);
+      };
+
+      ws.onerror = (e) => {
+        // WS は error 後に必ず close が来るので、reconnect は onclose 専属。
+        // ここでは log のみ (= setTimeout すると double-reconnect になる)。
+        console.warn("[bubble] ws error:", e);
       };
     }
 

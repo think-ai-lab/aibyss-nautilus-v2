@@ -1,0 +1,123 @@
+/**
+ * server.routes.test.ts — Phase 0.5-H: bubble 8 routes の HTTP 検証
+ *
+ * server.ts の `server` const を ephemeral port (`.listen(0)`) で bind し、
+ * fetch で各 URL を叩いて status code + Content-Type + body 先頭を検証する。
+ *
+ * 検証範囲:
+ * - 8 valid bubble routes (= /bubble/raisehand/{mimi,chisame,sakura},
+ *   /bubble/status/{mimi,chisame,sakura,octamaid}, /bubble/content) → 200
+ * - 旧 /bubble / /bubble.html → 404 (= Phase 0.5-H で物理削除済)
+ * - 不正 URL (= 除外キャラ raisehand / 未知 usage / missing character 等) → 404
+ *
+ * 実 SSE 接続 / Redis 接続はテストしない (= unit テスト範囲外、E2E 実走で確認)。
+ */
+
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import type { AddressInfo } from "node:net";
+import { server } from "../server.js";
+
+let baseUrl = "";
+
+beforeAll(async () => {
+  await new Promise<void>((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address() as AddressInfo;
+      baseUrl = `http://127.0.0.1:${addr.port}`;
+      resolve();
+    });
+  });
+});
+
+afterAll(async () => {
+  await new Promise<void>((resolve, reject) => {
+    server.close((err) => (err ? reject(err) : resolve()));
+  });
+});
+
+describe("server bubble routes (Phase 0.5-H)", () => {
+  // ─── 8 valid bubble routes (= キャラ × 用途分割の全組み合わせ) ───
+  const VALID_ROUTES = [
+    "/bubble/raisehand/mimi",
+    "/bubble/raisehand/chisame",
+    "/bubble/raisehand/sakura",
+    "/bubble/status/mimi",
+    "/bubble/status/chisame",
+    "/bubble/status/sakura",
+    "/bubble/status/octamaid",
+    "/bubble/content",
+  ];
+
+  it.each(VALID_ROUTES)("%s → 200 + text/html + bubble.html 本体", async (path) => {
+    const res = await fetch(`${baseUrl}${path}`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/html");
+    const body = await res.text();
+    // bubble.html の DOCTYPE と単一 bubble area DOM の存在を確認 (= H-2 で集約済)
+    expect(body.startsWith("<!DOCTYPE html>")).toBe(true);
+    expect(body).toContain('class="bubble-area"');
+  });
+
+  // Phase 0.5-H-5: OBS CEF cache 問題対策で Cache-Control: no-store 付与済を保証する。
+  it.each(VALID_ROUTES)("%s → Cache-Control: no-store (= OBS CEF cache 無効化)", async (path) => {
+    const res = await fetch(`${baseUrl}${path}`);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+  });
+
+  // Phase 0.5-H-7: V2 起動時刻を HTML コメントで注入し、V2 restart 時に必ず
+  // CEF cache が invalidate されることを保証する (= H-5 で防げない既存 cache 問題への対策)。
+  it("/bubble/raisehand/mimi → body に v2-startup タイムスタンプ comment が含まれる", async () => {
+    const res = await fetch(`${baseUrl}/bubble/raisehand/mimi`);
+    const body = await res.text();
+    // ISO 8601 形式の startup 時刻が HTML コメントとして埋め込まれている
+    expect(body).toMatch(/<!-- v2-startup: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
+  });
+
+  // ─── 旧 endpoint の物理削除確認 (= Phase 0.5-H で /bubble・/bubble.html を削除) ───
+  it("旧 /bubble → 404 (= Phase 0.5-H で物理削除済)", async () => {
+    const res = await fetch(`${baseUrl}/bubble`);
+    expect(res.status).toBe(404);
+  });
+
+  it("旧 /bubble.html → 404 (= Phase 0.5-H で物理削除済)", async () => {
+    const res = await fetch(`${baseUrl}/bubble.html`);
+    expect(res.status).toBe(404);
+  });
+
+  // ─── 設計上除外されている組み合わせ → 404 (= ハードコード ALLOWED_BUBBLE_ROUTES) ───
+  it("/bubble/raisehand/ruka → 404 (= ruka 用 bubble なし、設計通り)", async () => {
+    const res = await fetch(`${baseUrl}/bubble/raisehand/ruka`);
+    expect(res.status).toBe(404);
+  });
+
+  it("/bubble/raisehand/octamaid → 404 (= octamaid 挙手しない、§5.5 C1 設計通り)", async () => {
+    const res = await fetch(`${baseUrl}/bubble/raisehand/octamaid`);
+    expect(res.status).toBe(404);
+  });
+
+  it("/bubble/status/ruka → 404 (= ruka 用 bubble なし、設計通り)", async () => {
+    const res = await fetch(`${baseUrl}/bubble/status/ruka`);
+    expect(res.status).toBe(404);
+  });
+
+  // ─── 構文不正 URL → 404 ───
+  it("/bubble/foo (= 未知 usage) → 404", async () => {
+    const res = await fetch(`${baseUrl}/bubble/foo`);
+    expect(res.status).toBe(404);
+  });
+
+  it("/bubble/raisehand (= character 欠落) → 404", async () => {
+    const res = await fetch(`${baseUrl}/bubble/raisehand`);
+    expect(res.status).toBe(404);
+  });
+
+  it("/bubble/raisehand/ (= 末尾スラッシュ + character 欠落) → 404", async () => {
+    const res = await fetch(`${baseUrl}/bubble/raisehand/`);
+    expect(res.status).toBe(404);
+  });
+
+  it("/bubble/content/extra (= 余計なセグメント) → 404", async () => {
+    const res = await fetch(`${baseUrl}/bubble/content/extra`);
+    expect(res.status).toBe(404);
+  });
+});
