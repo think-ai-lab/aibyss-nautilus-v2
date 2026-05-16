@@ -1,16 +1,32 @@
 # aibyss-nautilus-v2
 
 A.I.byss Suite の「操舵輪」。HUD サーバ + OBS オーバーレイ。
-`tts.done` / `bubble.update` を Redis Streams から購読し、ブラウザ (SSE) へリアルタイムに字幕・吹き出しを表示する。
+`tts.done` / `bubble.update` / `character.status.update` を Redis Streams から購読し、
+ブラウザ (WebSocket) へリアルタイムに字幕・吹き出し・キャラクター状態を broadcast する。
 
-> **テスト**: 35 passed
+> **テスト**: 101 passed (= bus + events + events.bubble + status + bubble + server.routes + server.ws)
+> **実装状況** (2026-05-16):
+> - Phase 0.5-B-α — `/status` キャラクター状態 dashboard (= mimi/chisame/sakura/octamaid/ruka の READY/THINKING/TOOL_CALLING/RAISEHAND/TALKING を card 表示)
+> - Phase 0.5-E — bubble 3 系統分離 (raisehand / speech_status / speech_content category)
+> - Phase 0.5-H — bubble をキャラ × 用途で 8 OBS sources に分割 (= 立ち絵隣に独立配置可能)
+> - Phase 0.5-H-5/H-7 — `Cache-Control: no-store` + V2 起動時刻注入 (= OBS CEF cache 問題対策)
+> - Phase 0.5-K — approval / status hide / pose neutral / done event の 5 段階 UX 改善
+> - Phase 0.5-L — SSE → WebSocket 移行 (= Chromium per-origin 接続上限 6 突破、WS 上限 255)
 
 ### HUD エンドポイント
 
-| URL | 用途 | OBS ブラウザソースサイズ |
+| URL | 用途 | OBS ブラウザソースサイズ目安 |
 |-----|------|----------------------|
-| `http://localhost:3200/` | 字幕 + イベントログ (開発用) | フル画面 |
-| `http://localhost:3200/bubble` | 吹き出しオーバーレイ (配信用) | 1600×400 |
+| `http://localhost:3200/` | 字幕 + イベントログ (= 開発用) | フル画面 |
+| `http://localhost:3200/status` | キャラクター状態 dashboard (= 開発者向け、配信外) | フル画面 |
+| `http://localhost:3200/ws` | WebSocket endpoint (= 全 bubble + status が接続) | (= 直接アクセス不要) |
+| `http://localhost:3200/bubble/raisehand/{mimi,chisame,sakura}` | キャラ別挙手 bubble (= 3 sources) | 300×200 (= 立ち絵隣) |
+| `http://localhost:3200/bubble/status/{mimi,chisame,sakura,octamaid}` | キャラ別状態遷移 bubble (= 4 sources、thinking/answering/done) | 300×200 (= 立ち絵隣) |
+| `http://localhost:3200/bubble/content` | 全キャラ共用発話テロップ (= 1 source、画面下端帯) | 2400×400〜600 |
+
+**OBS browser source 合計 8 個** (= raisehand 3 + status 4 + content 1)。 各 source は WebSocket
+で `/ws` に接続、bubble.html / status.html が URL pathname を parse して mode + character
+を判定し client-side で filtering する設計。
 
 ## セットアップ
 
@@ -107,18 +123,21 @@ Redis 接続不要。全テストはモックベース。
 ## アーキテクチャ
 
 ```
-tts.done (Redis Streams)
+Redis Streams (= aibyss:events)
     │
     ▼ [Consumer Group: cg-v2]
-src/server.ts
-    │  buildHudCaption() ← src/events.ts
-    │  validateEvent()   ← src/schema.ts  (G-6)
+src/server.ts (= Phase 0.5-L で WebSocket 経由に統一)
     │
-    ├─ XADD → hud.caption (Redis Streams)
-    └─ SSE broadcast
+    ├─ tts.done → buildHudCaption() → XADD hud.caption + broadcast
+    ├─ bubble.update → normalizeBubbleCategory() → broadcast (= raisehand / speech_status / speech_content)
+    ├─ character.status.update → broadcast (= 素通し)
+    │
+    └─ WebSocket broadcast (= /ws、wsClients Set 全員に同報)
          │
          ▼
-   public/index.html  (ブラウザ字幕 HUD)
+   public/bubble.html  (= 8 sources、URL pathname で mode + character 判定)
+   public/status.html  (= /status dashboard、全キャラ状態 card)
+   public/index.html   (= 開発用、字幕 + event ログ)
 ```
 
 **Guardrails**
