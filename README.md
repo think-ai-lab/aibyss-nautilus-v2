@@ -1,11 +1,16 @@
-# aibyss-nautilus-v2
+# aibyss-nautilus-v2 (V2)
 
-A.I.byss Suite の「操舵輪」。HUD サーバ + OBS オーバーレイ。
+A.I.byss Suite の **操舵輪（HUD）**。HUD サーバ + OBS オーバーレイ。
 `tts.done` / `bubble.update` / `character.status.update` を Redis Streams から購読し、
 ブラウザ (WebSocket) へリアルタイムに字幕・吹き出し・キャラクター状態を broadcast する。
+`tts.done` からは `hud.caption` を生成して Redis に publish し直し、C2 にも残る。
+
+> 深海の潮流（配信の流れ）を読み、配信者がコンテンツに集中できるよう支える操舵輪。
+
+関連リポジトリ: [L2 = aibyss-lab-lounge](https://github.com/think-ai-lab/aibyss-lab-lounge)（会話ランタイム / 発行元）・[C2 = aibyss-coral-chronicle](https://github.com/think-ai-lab/aibyss-coral-chronicle)（歴史書 / RAG）・[aibyss-workspace](https://github.com/think-ai-lab/aibyss-workspace)（港 / 共通スキーマ）。
 
 > **テスト**: 101 passed (= bus + events + events.bubble + status + bubble + server.routes + server.ws)
-> **実装状況** (2026-05-16):
+> **実装状況** (2026-05-25):
 > - Phase 0.5-B-α — `/status` キャラクター状態 dashboard (= mimi/chisame/sakura/octamaid/ruka の READY/THINKING/TOOL_CALLING/RAISEHAND/TALKING を card 表示)
 > - Phase 0.5-E — bubble 3 系統分離 (raisehand / speech_status / speech_content category)
 > - Phase 0.5-H — bubble をキャラ × 用途で 8 OBS sources に分割 (= 立ち絵隣に独立配置可能)
@@ -122,22 +127,21 @@ Redis 接続不要。全テストはモックベース。
 
 ## アーキテクチャ
 
-```
-Redis Streams (= aibyss:events)
-    │
-    ▼ [Consumer Group: cg-v2]
-src/server.ts (= Phase 0.5-L で WebSocket 経由に統一)
-    │
-    ├─ tts.done → buildHudCaption() → XADD hud.caption + broadcast
-    ├─ bubble.update → normalizeBubbleCategory() → broadcast (= raisehand / speech_status / speech_content)
-    ├─ character.status.update → broadcast (= 素通し)
-    │
-    └─ WebSocket broadcast (= /ws、wsClients Set 全員に同報)
-         │
-         ▼
-   public/bubble.html  (= 8 sources、URL pathname で mode + character 判定)
-   public/status.html  (= /status dashboard、全キャラ状態 card)
-   public/index.html   (= 開発用、字幕 + event ログ)
+内部構造の編集可能な詳細図（Consumer ハンドラ・hud.caption publish・WebSocket broadcast・HTTP routes）:
+[`../aibyss-workspace/docs/diagrams/nautilus-v2-internals.drawio`](../aibyss-workspace/docs/diagrams/nautilus-v2-internals.drawio)
+
+```mermaid
+flowchart TD
+    RS["Redis Streams（aibyss:events）"] -->|Consumer Group cg-v2| SV["src/server.ts<br/>（Phase 0.5-L で WebSocket 経由に統一）"]
+    SV --> H1["tts.done → buildHudCaption()<br/>→ XADD hud.caption + broadcast"]
+    SV --> H2["bubble.update → normalizeBubbleCategory()<br/>→ broadcast（raisehand / speech_status / speech_content）"]
+    SV --> H3["character.status.update → broadcast（素通し）"]
+    H1 --> WSB["WebSocket broadcast<br/>（/ws、wsClients Set 全員に同報）"]
+    H2 --> WSB
+    H3 --> WSB
+    WSB --> BH["public/bubble.html<br/>（8 sources、URL pathname で mode + character 判定）"]
+    WSB --> SH["public/status.html<br/>（/status dashboard、全キャラ状態 card）"]
+    WSB --> IH["public/index.html<br/>（開発用、字幕 + event ログ）"]
 ```
 
 **Guardrails**
@@ -197,7 +201,11 @@ Invoke-RestMethod "http://localhost:8100/timeline?stream_id=$sid" | ConvertTo-Js
 
 ---
 
-## 3. Nautilus-V2（V2）機能概要
+## 3. Nautilus-V2（V2）機能概要（将来構想を含む）
+
+> **現状**: 上記のとおり、実装済みなのは HUD（字幕・吹き出し・キャラ状態オーバーレイ）と
+> `tts.done` → `hud.caption` の生成・broadcast。以下 3.x はコメント潮流分析・モデレーション等を
+> 含む **設計ビジョン**で、多くは未実装。実態と区別して読むこと。
 
 ### 3.1 目的
 
@@ -257,3 +265,14 @@ Invoke-RestMethod "http://localhost:8100/timeline?stream_id=$sid" | ConvertTo-Js
 - V2は「一次情報の正史」を持たない
     
     → 正史はC2。V2は読み解いて操舵し、結果をC2へ書き戻す。
+
+---
+
+## 設計ドキュメント
+
+| ドキュメント | 場所 |
+|------------|------|
+| システム連携全体図 / イベントライフサイクル | [`../aibyss-workspace/docs/diagrams/`](../aibyss-workspace/docs/diagrams/) |
+| システム全体設計（アーキテクチャ） | [`../aibyss-workspace/docs/architecture.md`](../aibyss-workspace/docs/architecture.md) |
+| V2 詳細設計 | `../aibyss-workspace/docs/design/nautilus-v2.md` |
+| Event Envelope スキーマ | [`../aibyss-workspace/specs/event-envelope-0.1.schema.json`](../aibyss-workspace/specs/event-envelope-0.1.schema.json) |
