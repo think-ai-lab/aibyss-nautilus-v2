@@ -128,12 +128,14 @@
     body.char-sakura   .bubble-area, .bubble-area.char-sakura   { border-left-color: #e8d44e; }
     body.char-octamaid .bubble-area, .bubble-area.char-octamaid { border-left-color: #4ecdc4; }
     body.char-ruka     .bubble-area, .bubble-area.char-ruka     { border-left-color: #e8a04e; }
+    body.char-aruka    .bubble-area, .bubble-area.char-aruka    { border-left-color: #6e80a8; }
 
     body.char-mimi     .bubble-character, .bubble-area.char-mimi     .bubble-character { color: #c49de8; }
     body.char-chisame  .bubble-character, .bubble-area.char-chisame  .bubble-character { color: #7db4e8; }
     body.char-sakura   .bubble-character, .bubble-area.char-sakura   .bubble-character { color: #f0e06e; }
     body.char-octamaid .bubble-character, .bubble-area.char-octamaid .bubble-character { color: #6ee8de; }
     body.char-ruka     .bubble-character, .bubble-area.char-ruka     .bubble-character { color: #f0c06e; }
+    body.char-aruka    .bubble-character, .bubble-area.char-aruka    .bubble-character { color: #9fb0d0; }
   </style>
 </head>
 <body>
@@ -173,6 +175,7 @@
     };
 
     const CHARACTER_NAMES = {
+      aruka:    "アルカ",
       mimi:     "ミミ・オクタヴィア",
       chisame:  "波心ちさめ",
       sakura:   "八重笠さくら",
@@ -279,7 +282,7 @@
     // ─── speech_content 表示 logic (= speaking 中の chunk text 更新) ───
     // content mode は character bypass のため、event ごとにアクセントカラーを動的切替。
     let contentSafetyTimer = null;
-    const CHAR_CLASSES = ["char-mimi", "char-chisame", "char-sakura", "char-octamaid", "char-ruka"];
+    const CHAR_CLASSES = ["char-aruka", "char-mimi", "char-chisame", "char-sakura", "char-octamaid", "char-ruka"];
 
     function showContent(payload) {
       const { character, step, text } = payload;
@@ -300,7 +303,7 @@
       area.root.classList.add("visible");
 
       if (contentSafetyTimer) clearTimeout(contentSafetyTimer);
-      contentSafetyTimer = setTimeout(() => hideBubble(), 30000);
+      contentSafetyTimer = setTimeout(() => hideBubble(), 60000);  // 長尺セリフ（最長41s/さくら slow）でも切れないよう延長
     }
 
     // ─── raisehand 表示 logic (= ttl_ms 制御、Phase 0.5-E 既存踏襲) ───

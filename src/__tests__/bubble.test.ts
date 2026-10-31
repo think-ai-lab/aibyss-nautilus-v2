@@ -161,4 +161,20 @@ describe("bubble.html (Phase 0.5-H)", () => {
     // handleBubbleUpdate: content mode で speech_status done event は hideBubble に振り分け
     expect(BUBBLE_HTML).toMatch(/mode === "content"[\s\S]*?speech_status[\s\S]*?"done"[\s\S]*?hideBubble\(\)/);
   });
+
+  // アルカは表示名の table と 2 種類のアクセントカラーに加え、content mode が動的に切り替える
+  // CHAR_CLASSES にも載っていないと、前のキャラの色が残る。
+  // "ruka:" の部分一致は aruka でも通ってしまうので、値まで含めて確認する。
+  it("アルカの表示名とアクセントカラーを定義し、content mode の切替対象に含める", () => {
+    expect(BUBBLE_HTML).toMatch(/\baruka:\s+"アルカ"/);
+    expect(BUBBLE_HTML).toMatch(/body\.char-aruka\s+\.bubble-area[^{]*\{\s*border-left-color/);
+    expect(BUBBLE_HTML).toMatch(/body\.char-aruka\s+\.bubble-character[^{]*\{\s*color/);
+    expect(BUBBLE_HTML).toMatch(/const CHAR_CLASSES = \[[^\]]*"char-aruka"/);
+  });
+
+  // 長尺セリフ（最長 41 秒）が表示の途中で消えないよう、content mode の safety timer は 60 秒。
+  // RAISEHAND_SAFETY_MS の 600000 も文字列 "60000" を含むので、部分一致ではなく代入文で確認する。
+  it("content mode の safety timer は 60 秒 (= 長尺セリフでも切れない)", () => {
+    expect(BUBBLE_HTML).toMatch(/contentSafetyTimer = setTimeout\(\(\) => hideBubble\(\), 60000\)/);
+  });
 });
