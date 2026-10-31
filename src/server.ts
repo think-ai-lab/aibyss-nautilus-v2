@@ -20,7 +20,9 @@ import {
 } from "./events.js";
 import { ensureConsumerGroup, publishEvent } from "./bus.js";
 
-const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:6379";
+// WHY: Windows の localhost は ::1 を先に試すので、IPv4 だけで待ち受ける Redis だと接続ごとに
+//      約 2 秒失う。loopback の IPv4 を直接指す。
+const REDIS_URL = process.env.REDIS_URL ?? "redis://127.0.0.1:6379";
 const STREAM_KEY = process.env.REDIS_STREAM_KEY ?? "aibyss:events";
 const PORT = parseInt(process.env.V2_HUD_PORT ?? "3200", 10);
 const CONSUMER_GROUP = "cg-v2";
@@ -253,7 +255,9 @@ server.on("upgrade", (req, socket, head) => {
 // ── 起動 ─────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
-  const HOST = process.env.V2_HUD_HOST ?? "0.0.0.0";
+  // WHY: HUD は認証なしなので、既定は同じ機械からだけ見える loopback にする。OBS を別の PC で
+  //      動かすときだけ .env で V2_HUD_HOST=0.0.0.0 を指定し、Firewall で受信元を絞る。
+  const HOST = process.env.V2_HUD_HOST ?? "127.0.0.1";
   server.listen(PORT, HOST, () => {
     console.log(`[v2] HUD サーバ起動: http://${HOST}:${PORT}`);
   });

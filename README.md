@@ -22,12 +22,12 @@ A.I.byss Suite の **観測器（HUD）**。HUD サーバ + OBS オーバーレ�
 
 | URL | 用途 | OBS ブラウザソースサイズ目安 |
 |-----|------|----------------------|
-| `http://localhost:3200/` | 字幕 + イベントログ (= 開発用) | フル画面 |
-| `http://localhost:3200/status` | キャラクター状態 dashboard (= 開発者向け、配信外) | フル画面 |
-| `http://localhost:3200/ws` | WebSocket endpoint (= 全 bubble + status が接続) | (= 直接アクセス不要) |
-| `http://localhost:3200/bubble/raisehand/{mimi,chisame,sakura}` | キャラ別挙手 bubble (= 3 sources) | 300×200 (= 立ち絵隣) |
-| `http://localhost:3200/bubble/status/{mimi,chisame,sakura,octamaid}` | キャラ別状態遷移 bubble (= 4 sources、thinking/answering/done) | 300×200 (= 立ち絵隣) |
-| `http://localhost:3200/bubble/content` | 全キャラ共用発話テロップ (= 1 source、画面下端帯) | 2400×400〜600 |
+| `http://127.0.0.1:3200/` | 字幕 + イベントログ (= 開発用) | フル画面 |
+| `http://127.0.0.1:3200/status` | キャラクター状態 dashboard (= 開発者向け、配信外) | フル画面 |
+| `http://127.0.0.1:3200/ws` | WebSocket endpoint (= 全 bubble + status が接続) | (= 直接アクセス不要) |
+| `http://127.0.0.1:3200/bubble/raisehand/{mimi,chisame,sakura}` | キャラ別挙手 bubble (= 3 sources) | 300×200 (= 立ち絵隣) |
+| `http://127.0.0.1:3200/bubble/status/{mimi,chisame,sakura,octamaid}` | キャラ別状態遷移 bubble (= 4 sources、thinking/answering/done) | 300×200 (= 立ち絵隣) |
+| `http://127.0.0.1:3200/bubble/content` | 全キャラ共用発話テロップ (= 1 source、画面下端帯) | 2400×400〜600 |
 
 **OBS browser source 合計 8 個** (= raisehand 3 + status 4 + content 1)。 各 source は WebSocket
 で `/ws` に接続、bubble.html / status.html が URL pathname を parse して mode + character
@@ -63,7 +63,7 @@ pnpm dev
 
 ```bash
 # ブラウザで HUD を開く
-start http://localhost:3200
+start http://127.0.0.1:3200
 
 # L2 エミッタでイベントを流す（aibyss-lab-lounge リポジトリで）
 uv run python -m lab_lounge.emitter "テスト字幕"
@@ -79,7 +79,7 @@ L2 が real LLM + real TTS で動作している状態では、
 ### 確認手順
 
 1. Redis / C2 / V2 / VOICEVOX を起動する（順番は `aibyss-workspace/docs/plan/real-e2e.md` 参照）
-2. ブラウザで http://localhost:3200 を開いておく
+2. ブラウザで http://127.0.0.1:3200 を開いておく
 3. L2 エミッタを実行する
 
 ```powershell
@@ -96,7 +96,7 @@ uv run python -m lab_lounge.run_once --stream-id $SID
 5. C2 で `hud.caption` が保存されたことを確認する
 
 ```powershell
-(Invoke-RestMethod "http://localhost:8100/timeline?stream_id=$SID").events |
+(Invoke-RestMethod "http://127.0.0.1:8100/timeline?stream_id=$SID").events |
   Where-Object { $_.type -eq "hud.caption" } | ConvertTo-Json -Depth 4
 ```
 
@@ -160,10 +160,10 @@ flowchart TD
 
 | 変数 | 既定値 | 説明 |
 |------|--------|------|
-| `REDIS_URL` | `redis://localhost:6379` | Redis 接続 URL。**未設定時はローカル既定値を自動使用**（`.env` 不要）。空文字列にすると Consumer 無効 |
+| `REDIS_URL` | `redis://127.0.0.1:6379` | Redis 接続 URL。**未設定時はローカル既定値を自動使用**（`.env` 不要）。空文字列にすると Consumer 無効 |
 | `REDIS_STREAM_KEY` | `aibyss:events` | Redis Streams キー |
 | `V2_HUD_PORT` | `3200` | HUD サーバのポート |
-| `V2_HUD_HOST` | `0.0.0.0` | HUD サーバのバインドホスト |
+| `V2_HUD_HOST` | `127.0.0.1` | HUD サーバのバインドホスト。HUD は認証なしなので既定は同じ機械からだけ見える。OBS を別の PC で動かすときは `0.0.0.0` にし、Firewall で受信元をその PC に絞る（OBS の URL は `http://<この機械の IP>:3200/...`） |
 | `AIBYSS_SCHEMA_PATH` | （自動探索） | `event-envelope-0.1.schema.json` への絶対パス |
 
 ## Step 6 スモークテスト — V2 の役割と成功判定
@@ -174,8 +174,8 @@ flowchart TD
 ### V2 成功ログ
 
 ```
-[v2] HUD サーバ起動: http://localhost:3200
-[v2] Redis 接続完了: redis://localhost:6379
+[v2] HUD サーバ起動: http://127.0.0.1:3200
+[v2] Redis 接続完了: redis://127.0.0.1:6379
 ```
 
 `tts.done` を受信したとき追加で出力するログ（`console.error` ではなく正常フロー）:
@@ -186,7 +186,7 @@ flowchart TD
 
 ### ブラウザでの確認
 
-1. `http://localhost:3200` を開く（字幕エリアが白枠＝待機中）
+1. `http://127.0.0.1:3200` を開く（字幕エリアが白枠＝待機中）
 2. L2 エミッタを実行する
 3. 字幕エリアに `llm.final.payload.text`（LLM ダミー応答テキスト）が数秒表示されれば **E 条件クリア**
 4. 右上のイベントログ欄に `hud.caption` が 1 件追記されれば **V2 → C2 連携クリア**
@@ -195,7 +195,7 @@ flowchart TD
 
 ```powershell
 $sid = "L2 エミッタの stream_id"
-Invoke-RestMethod "http://localhost:8100/timeline?stream_id=$sid" | ConvertTo-Json -Depth 5
+Invoke-RestMethod "http://127.0.0.1:8100/timeline?stream_id=$sid" | ConvertTo-Json -Depth 5
 # total: 4 かつ 4件目 type="hud.caption" source="nautilus-v2" であることを確認
 ```
 
