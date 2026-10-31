@@ -1,11 +1,11 @@
 # aibyss-nautilus-v2 (V2)
 
-A.I.byss Suite の **操舵輪（HUD）**。HUD サーバ + OBS オーバーレイ。
+A.I.byss Suite の **観測器（HUD）**。HUD サーバ + OBS オーバーレイ。
 `tts.done` / `bubble.update` / `character.status.update` を Redis Streams から購読し、
 ブラウザ (WebSocket) へリアルタイムに字幕・吹き出し・キャラクター状態を broadcast する。
 `tts.done` からは `hud.caption` を生成して Redis に publish し直し、C2 にも残る。
 
-> 深海の潮流（配信の流れ）を読み、配信者がコンテンツに集中できるよう支える操舵輪。
+> 深海の潮流（配信の流れ）を読み、配信者がコンテンツに集中できるよう支える観測器。
 
 関連リポジトリ: [L2 = aibyss-lab-lounge](https://github.com/think-ai-lab/aibyss-lab-lounge)（会話ランタイム / 発行元）・[C2 = aibyss-coral-chronicle](https://github.com/think-ai-lab/aibyss-coral-chronicle)（歴史書 / RAG）・[aibyss-workspace](https://github.com/think-ai-lab/aibyss-workspace)（港 / 共通スキーマ）。
 
@@ -264,7 +264,7 @@ Invoke-RestMethod "http://localhost:8100/timeline?stream_id=$sid" | ConvertTo-Js
 
 - V2は「一次情報の正史」を持たない
     
-    → 正史はC2。V2は読み解いて操舵し、結果をC2へ書き戻す。
+    → 正史はC2。V2は読み解いて、結果をC2へ書き戻す。
 
 ---
 
