@@ -9,7 +9,7 @@ A.I.byss Suite の **観測器（HUD）**。HUD サーバ + OBS オーバーレ�
 
 関連リポジトリ: [L2 = aibyss-lab-lounge](https://github.com/think-ai-lab/aibyss-lab-lounge)（会話ランタイム / 発行元）・[C2 = aibyss-coral-chronicle](https://github.com/think-ai-lab/aibyss-coral-chronicle)（歴史書 / RAG）・[aibyss-workspace](https://github.com/think-ai-lab/aibyss-workspace)（港 / 共通スキーマ）。
 
-> **テスト**: 101 passed (= bus + events + events.bubble + status + bubble + server.routes + server.ws)
+> **テスト**: 129 passed (= bus + events + events.bubble + status + bubble + server.routes + server.ws)
 > **実装状況** (2026-05-25):
 > - Phase 0.5-B-α — `/status` キャラクター状態 dashboard (= mimi/chisame/sakura/octamaid/ruka の READY/THINKING/TOOL_CALLING/RAISEHAND/TALKING を card 表示)
 > - Phase 0.5-E — bubble 3 系統分離 (raisehand / speech_status / speech_content category)
@@ -25,6 +25,7 @@ A.I.byss Suite の **観測器（HUD）**。HUD サーバ + OBS オーバーレ�
 | `http://127.0.0.1:3200/` | 字幕 + イベントログ (= 開発用) | フル画面 |
 | `http://127.0.0.1:3200/status` | キャラクター状態 dashboard (= 開発者向け、配信外) | フル画面 |
 | `http://127.0.0.1:3200/ws` | WebSocket endpoint (= 全 bubble + status が接続) | (= 直接アクセス不要) |
+| `http://127.0.0.1:3200/health` | サーバの状態 (= [読み方](#サーバの状態を確かめるhealth)) | (= OBS には置かない) |
 | `http://127.0.0.1:3200/bubble/raisehand/{mimi,chisame,sakura}` | キャラ別挙手 bubble (= 3 sources) | 300×200 (= 立ち絵隣) |
 | `http://127.0.0.1:3200/bubble/status/{mimi,chisame,sakura,octamaid}` | キャラ別状態遷移 bubble (= 4 sources、thinking/answering/done) | 300×200 (= 立ち絵隣) |
 | `http://127.0.0.1:3200/bubble/content` | 全キャラ共用発話テロップ (= 1 source、画面下端帯) | 2400×400〜600 |
@@ -70,6 +71,59 @@ uv run python -m lab_lounge.emitter "テスト字幕"
 ```
 
 字幕エリアにテキストが表示されれば疎通成功。
+
+### サーバの状態を確かめる（`/health`）
+
+`GET /health` は、字幕を届けられる状態かどうかを HTTP ステータスと JSON で返す。
+ポートが開いているだけでは分からないこと（Redis へ繋がっているか、Consumer が動いているか）を見るためのもので、起動の点検もこれを読む。
+
+```bash
+# Windows PowerShell 5.1 では curl が別のコマンドを指すので curl.exe と書く
+curl -s -w "\n%{http_code}\n" http://127.0.0.1:3200/health
+```
+
+期待する出力（別の PC の OBS から 8 sources が繋がっている場合）:
+
+```
+{"status":"ok","ws_clients":{"total":8,"loopback":0,"lan":8}}
+200
+```
+
+| 状態 | HTTP | 本文 |
+|------|------|------|
+| `REDIS_URL` が空（Consumer を動かさない設定） | 200 | `{"status":"disabled","ws_clients":{...}}` |
+| Redis の sub と pub がどちらも ready で、Consumer ループが動いている | 200 | `{"status":"ok","ws_clients":{...}}` |
+| それ以外（起動時に Redis へ繋がらず再試行している間など） | 503 | `{"status":"degraded","redis":{"sub":false,"pub":false},"consumer":"stopped","ws_clients":{...}}` |
+
+- `redis.sub` / `redis.pub`: 購読用と発行用の接続が、それぞれコマンドを受けられる状態か
+- `consumer`: Consumer ループが動いていれば `running`、まだ始まっていなければ `stopped`
+- `ws_clients`: 開いている WebSocket の数。`loopback` はこの機械から（`127.0.0.1` / `::1` / `::ffff:127.0.0.1`）、`lan` はそれ以外から、`total` はその合計。`/health` は認証なしで LAN に出ることがあるので、接続元のアドレス自体は返さない
+
+> **`/health` に繋がらないとき**: 稼働中に Redis が落ちると Consumer ループが例外で止まり、V2 はプロセスごと終了する（exit 1）。この場合は 503 ではなく接続エラーになる。V2 のログの `Consumer ループ異常終了` を確かめて、Redis を戻してから起動し直す。
+
+### OBS を別の PC で動かすときの確認
+
+`V2_HUD_HOST=0.0.0.0` で HUD を LAN へ出しているのに OBS に何も映らないときは、次の順に確かめる。
+`192.0.2.10` は HUD を動かしている機械のアドレスに読み替える。2 と 3 のコマンドは OBS の PC が macOS の場合の例。
+
+1. **HUD の機械で `ws_clients.lan` を見る。** 0 なら OBS の PC は繋がっていない。
+
+   ```bash
+   curl -s http://127.0.0.1:3200/health
+   ```
+
+2. **OBS の PC から HUD へ届くかを確かめる。** タイムアウトするなら Firewall かネットワークで止まっている。
+
+   ```bash
+   curl -s --max-time 3 http://192.0.2.10:3200/health
+   ```
+
+3. **OBS の PC の送信元アドレスが Firewall の許可先と同じかを確かめる。** Wi-Fi と有線の両方が繋がっている PC では、HUD へ向かう通信が思っていたのとは別の NIC から出ることがある。
+
+   ```bash
+   route -n get 192.0.2.10 | grep interface   # HUD へ向かう通信が出ていく NIC（例: en0）
+   ipconfig getifaddr en0                     # その NIC のアドレス。HUD の機械の Firewall ではこれを許可する
+   ```
 
 ## real E2E での HUD 確認（Phase 1〜5 完了後）
 
@@ -160,10 +214,10 @@ flowchart TD
 
 | 変数 | 既定値 | 説明 |
 |------|--------|------|
-| `REDIS_URL` | `redis://127.0.0.1:6379` | Redis 接続 URL。**未設定時はローカル既定値を自動使用**（`.env` 不要）。空文字列にすると Consumer 無効 |
+| `REDIS_URL` | `redis://127.0.0.1:6379` | Redis 接続 URL。**未設定時はローカル既定値を自動使用**（`.env` 不要）。空文字列にすると Consumer 無効（`/health` は `disabled`） |
 | `REDIS_STREAM_KEY` | `aibyss:events` | Redis Streams キー |
 | `V2_HUD_PORT` | `3200` | HUD サーバのポート |
-| `V2_HUD_HOST` | `127.0.0.1` | HUD サーバのバインドホスト。HUD は認証なしなので既定は同じ機械からだけ見える。OBS を別の PC で動かすときは `0.0.0.0` にし、Firewall で受信元をその PC に絞る（OBS の URL は `http://<この機械の IP>:3200/...`） |
+| `V2_HUD_HOST` | `127.0.0.1` | HUD サーバのバインドホスト。HUD は認証なしなので既定は同じ機械からだけ見える。OBS を別の PC で動かすときは `0.0.0.0` にし、Firewall で受信元をその PC に絞る（OBS の URL は `http://<この機械の IP>:3200/...`、繋がらないときは[確認の手順](#obs-を別の-pc-で動かすときの確認)） |
 | `AIBYSS_SCHEMA_PATH` | （自動探索） | `event-envelope-0.1.schema.json` への絶対パス |
 
 ## Step 6 スモークテスト — V2 の役割と成功判定
