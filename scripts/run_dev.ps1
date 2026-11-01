@@ -10,6 +10,9 @@
 #   2. .env.dev   (dev プロファイル固有の上書き: ストリーム名等)
 #   → .env.dev > .env > プロセス環境変数 の優先度 (シェルに残った値はファイルで上書きされる)
 #
+# 【起動前の検査】
+#   REDIS_STREAM_KEY の最終値が未設定、空、空白だけ、本番の 'aibyss:events' のどれかなら、起動せず exit 1 で止まる。
+#
 # 前提:
 #   - Redis が起動中 (docker compose up -d redis)
 #   - .env.dev が存在する (cp .env.example .env.dev して REDIS_STREAM_KEY を変更)
@@ -99,6 +102,21 @@ Write-Host "[nautilus-v2/dev] 起動設定 (最終値):" -ForegroundColor Cyan
 Write-Host "  REDIS_STREAM_KEY = $env:REDIS_STREAM_KEY"
 Write-Host "  V2_HUD_PORT      = $env:V2_HUD_PORT"
 Write-Host ""
+
+# ── 分離違反の安全チェック ──
+# WHY: V2 は未設定を本番の aibyss:events と読む (server.ts と bus.ts の既定) ので、.env.dev の行を書き忘れただけで
+#      dev の V2 が本番のストリームを読み、hud.caption を本番へ書き戻す。
+#      空の値は既定へ戻らず空の名前のストリームを読むので、どのイベントも届かない。これも止める。
+if ([string]::IsNullOrWhiteSpace($env:REDIS_STREAM_KEY)) {
+    Write-Warning "REDIS_STREAM_KEY が未設定か空です。未設定は本番 'aibyss:events' を読み、空の値にはどのイベントも届きません。"
+    Write-Warning ".env.dev に REDIS_STREAM_KEY=aibyss:events-dev を書いてください。"
+    exit 1
+}
+if ($env:REDIS_STREAM_KEY -eq "aibyss:events") {
+    Write-Warning "REDIS_STREAM_KEY が本番ストリーム 'aibyss:events' を指しています。dev の V2 が本番のストリームを読み、hud.caption を本番へ書き戻します。"
+    Write-Warning ".env.dev に REDIS_STREAM_KEY=aibyss:events-dev を書いてください。"
+    exit 1
+}
 
 Write-Host "[nautilus-v2/dev] V2 HUD サーバを起動します..." -ForegroundColor Green
 pnpm dev
