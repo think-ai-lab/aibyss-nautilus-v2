@@ -9,7 +9,7 @@ A.I.byss Suite の **観測器（HUD）**。HUD サーバ + OBS オーバーレ�
 
 関連リポジトリ: [L2 = aibyss-lab-lounge](https://github.com/think-ai-lab/aibyss-lab-lounge)（会話ランタイム / 発行元）・[C2 = aibyss-coral-chronicle](https://github.com/think-ai-lab/aibyss-coral-chronicle)（歴史書 / RAG）・[aibyss-workspace](https://github.com/think-ai-lab/aibyss-workspace)（港 / 共通スキーマ）。
 
-> **テスト**: 182 passed (= bus + events + events.bubble + status + bubble + server.routes + server.ws + server.wiring)
+> **テスト**: 218 passed (= bus + events + events.bubble + status + bubble + server.routes + server.ws + server.wiring + run-scripts)
 > **実装状況** (2026-05-25):
 > - Phase 0.5-B-α — `/status` キャラクター状態 dashboard (= mimi/chisame/sakura/octamaid/ruka の READY/THINKING/TOOL_CALLING/RAISEHAND/TALKING を card 表示)
 > - Phase 0.5-E — bubble 3 系統分離 (raisehand / speech_status / speech_content category)
@@ -60,6 +60,18 @@ pnpm dev
 # 開発 (aibyss:events-dev ストリーム、L2 dev / C2 dev と同じ)
 .\scripts\run_dev.ps1
 ```
+
+**run スクリプトが止まる条件**: `scripts/run_dev.ps1` と `scripts/run_prod.ps1` は `pnpm dev` の前に設定を確かめ、次のときは起動せず exit 1 で止まる。理由は窓に出る。
+`REDIS_STREAM_KEY` はファイルを読んだ後の最終値で判定する（`run_dev.ps1` は `.env.dev` > `.env` > シェルに残った値、`run_prod.ps1` は `.env` > シェルに残った値）。
+
+| スクリプト | 止まる条件 | 理由 |
+|-----------|-----------|------|
+| `run_dev.ps1` | `.env.dev` がない | dev の設定なしで動かさない |
+| `run_dev.ps1` | `REDIS_STREAM_KEY` が未設定、空、空白だけ | V2 は未設定を本番の `aibyss:events` と読む。空の値は既定へ戻らず空の名前のストリームを読むので、どのイベントも届かない |
+| `run_dev.ps1` | `REDIS_STREAM_KEY` が `aibyss:events` | dev の V2 が本番のストリームを読み、`hud.caption` を本番へ書き戻す |
+| `run_prod.ps1` | `.env` がない | 本番の設定なしで動かさない |
+| `run_prod.ps1` | `REDIS_STREAM_KEY` が空、空白だけ | 空の名前のストリームを読むので、本番の字幕が出ない。未設定は既定の `aibyss:events` へ向くので止めない |
+| `run_prod.ps1` | `REDIS_STREAM_KEY` が `aibyss:events-dev` | dev のストリームでは本番の字幕が出ない |
 
 ## 動作確認
 
@@ -183,6 +195,8 @@ pnpm test
 
 Redis 接続不要。全テストはモックベース。手元の `.env` は開かない（`vitest.config.ts` で `envDir` と `DOTENV_CONFIG_PATH` を `.env` のない場所へ向けている）。
 
+`run-scripts.test.ts` だけは本物の PowerShell を使う。Windows で pwsh 7.5 以上があるときに流し、それ以外は skip する。スクリプトを一時ディレクトリへ写し、ダミーの `.env` と記録するだけの偽の `pnpm.cmd` を置いて流すので、手元の `.env` は読まず、サービスも起動しない。
+
 ## アーキテクチャ
 
 内部構造の編集可能な詳細図（Consumer ハンドラ・hud.caption publish・WebSocket broadcast・HTTP routes）:
@@ -219,8 +233,8 @@ flowchart TD
 | 変数 | 既定値 | 説明 |
 |------|--------|------|
 | `REDIS_URL` | `redis://127.0.0.1:6379` | Redis 接続 URL。**未設定時はローカル既定値を自動使用**（`.env` 不要）。空文字列にすると Consumer 無効（`/health` は `disabled`） |
-| `REDIS_STREAM_KEY` | `aibyss:events` | Redis Streams キー |
-| `V2_HUD_PORT` | `3200` | HUD サーバのポート |
+| `REDIS_STREAM_KEY` | `aibyss:events` | Redis Streams キー。空の値は既定へ戻らない（[run スクリプトは止める](#起動)） |
+| `V2_HUD_PORT` | `3200` | HUD サーバのポート。空と空白だけは未指定と同じく `3200`。数として読めない値は既定へ戻さず、起動に失敗する |
 | `V2_HUD_HOST` | `127.0.0.1` | HUD サーバのバインドホスト。HUD は認証なしなので既定は同じ機械からだけ見える。空と `localhost` も `127.0.0.1` として扱う（空のままだと全 NIC で待ち受け、`localhost` のままだと `::1` で待ち受けて起動の点検と食い違うため）。OBS を別の PC で動かすときは `0.0.0.0` にし、Firewall で受信元をその PC に絞る（OBS の URL は `http://<この機械の IP>:3200/...`、繋がらないときは[確認の手順](#obs-を別の-pc-で動かすときの確認)） |
 | `AIBYSS_SCHEMA_PATH` | （自動探索） | `event-envelope-0.1.schema.json` への絶対パス |
 
