@@ -420,7 +420,12 @@ class FakeElement {
   className = "";
   textContent = "";
   children: Array<FakeElement | string> = [];
-  classList = { add: () => {}, remove: () => {} };
+  /** classList で今付いているクラス。 */
+  readonly classes = new Set<string>();
+  classList = {
+    add: (name: string): void => void this.classes.add(name),
+    remove: (name: string): void => void this.classes.delete(name),
+  };
 
   append(...nodes: Array<FakeElement | string>): void {
     this.children.push(...nodes);
@@ -449,7 +454,7 @@ class FakeWebSocket {
  *      script が触る範囲だけを偽物で用意する。ページは別の PC から開かれた想定にしておく。
  *
  * @param html / の HTML
- * @returns 要素の取得関数、作られた WebSocket の一覧、予約されたタイマーの一覧
+ * @returns 要素の取得関数、作られた WebSocket の一覧、予約されたタイマーとその待ち時間の一覧
  */
 function runIndexScript(html: string) {
   const script = /<script>([\s\S]*?)<\/script>/.exec(html)?.[1];
@@ -463,6 +468,7 @@ function runIndexScript(html: string) {
   };
   const sockets: FakeWebSocket[] = [];
   const timers: Array<() => void> = [];
+  const timerDelays: number[] = [];
 
   runInNewContext(script, {
     document: { getElementById: element, createElement: () => new FakeElement() },
@@ -473,11 +479,14 @@ function runIndexScript(html: string) {
       }
     },
     location: { protocol: "http:", host: "192.0.2.10:3200" },
-    setTimeout: (fn: () => void) => timers.push(fn),
+    setTimeout: (fn: () => void, delay: number) => {
+      timerDelays.push(delay);
+      return timers.push(fn);
+    },
     clearTimeout: () => {},
     console,
   });
-  return { element, sockets, timers };
+  return { element, sockets, timers, timerDelays };
 }
 
 describe("GET / (字幕 HUD)", () => {
@@ -517,6 +526,34 @@ describe("GET / (字幕 HUD)", () => {
     const [typeEl, , textEl] = entry.children as FakeElement[];
     expect(typeEl.textContent).toBe("hud.caption");
     expect(textEl.textContent).toBe(text);
+  });
+
+  it("hud.caption の字幕は display_ms の後に消える", async () => {
+    const { element, sockets, timers, timerDelays } = runIndexScript(await fetchIndexHtml());
+
+    sockets[0].onmessage({
+      data: JSON.stringify({ type: "hud.caption", payload: { text: "字幕", display_ms: 1500 } }),
+    });
+    expect(element("caption-area").classes.has("visible")).toBe(true);
+    expect(timerDelays).toEqual([1500]);
+
+    timers[0]();
+    expect(element("caption-area").classes.has("visible")).toBe(false);
+  });
+
+  it("bubble.update はログにだけ出し、字幕は変えない", async () => {
+    const { element, sockets } = runIndexScript(await fetchIndexHtml());
+
+    sockets[0].onmessage({
+      data: JSON.stringify({ type: "bubble.update", payload: { text: "考えています" } }),
+    });
+
+    const [entry] = element("log-entries").children as FakeElement[];
+    const [typeEl, , textEl] = entry.children as FakeElement[];
+    expect(typeEl.textContent).toBe("bubble.update");
+    expect(textEl.textContent).toBe("考えています");
+    expect(element("caption-area").textContent).toBe("");
+    expect(element("caption-area").classes.has("visible")).toBe(false);
   });
 
   it("接続と切断を表示し、切断後に繋ぎ直す", async () => {
