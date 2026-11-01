@@ -33,8 +33,8 @@ function Import-DotEnvFile {
         [string]$Path,
         [switch]$Override
     )
-    if (-not (Test-Path $Path)) { return }
-    foreach ($rawLine in Get-Content $Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    foreach ($rawLine in Get-Content -LiteralPath $Path) {
         $line = $rawLine.Trim()
         if (-not $line -or $line.StartsWith("#")) { continue }
         if ($line.StartsWith("export ")) {
@@ -79,18 +79,20 @@ function Import-DotEnvFile {
     }
 }
 
+# WHY: パスは -LiteralPath で渡す。既定では [ ] をワイルドカードと読むので、clone 先のパスに [ ] があると
+#      Set-Location が失敗し、Test-Path はファイルがあっても false を返す。
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-Set-Location $RepoRoot
+Set-Location -LiteralPath $RepoRoot
 
 $DevEnvFile = Join-Path $RepoRoot ".env.dev"
-if (-not (Test-Path $DevEnvFile)) {
+if (-not (Test-Path -LiteralPath $DevEnvFile)) {
     Write-Error ".env.dev が見つかりません。先に 'cp .env.example .env.dev' を実行して REDIS_STREAM_KEY を変更してください。"
     exit 1
 }
 
 # ── 1. .env を base として読み込み (強制上書き) ──
 $BaseEnvFile = Join-Path $RepoRoot ".env"
-if (Test-Path $BaseEnvFile) {
+if (Test-Path -LiteralPath $BaseEnvFile) {
     Write-Host "[nautilus-v2/dev] .env を base として読み込み..." -ForegroundColor Gray
     Import-DotEnvFile -Path $BaseEnvFile -Override
 } else {

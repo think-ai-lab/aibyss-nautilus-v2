@@ -15,6 +15,7 @@
  * - run_dev: REDIS_STREAM_KEY が未設定、空、空白だけ、本番の値なら起動しない
  * - run_prod: REDIS_STREAM_KEY が空、空白だけ、dev の値なら起動しない。未設定は既定の本番へ向くので起動する
  * - PowerShell の版: 1 行目で 7.5 以上を求め、Windows PowerShell では版が違うと伝えて止まる
+ * - [ ] を含むパス: ワイルドカードと読まず、隣の .env と .env.dev を読んで起動する
  */
 
 import { afterEach, describe, expect, it } from "vitest";
@@ -102,13 +103,14 @@ afterEach(() => {
  *
  * @param env .env に足す行。null なら .env を置かない
  * @param envDev .env.dev の行。null なら .env.dev を置かない
+ * @param repoDir 写しのリポのディレクトリ名
  * @returns 作った写し
  */
-function makeScene(env: string[] | null, envDev: string[] | null): Scene {
+function makeScene(env: string[] | null, envDev: string[] | null, repoDir = "repo"): Scene {
   const base = mkdtempSync(join(tmpdir(), "aibyss-v2-run-scripts-"));
   createdDirs.push(base);
 
-  const root = join(base, "repo");
+  const root = join(base, repoDir);
   mkdirSync(join(root, "scripts"), { recursive: true });
   for (const script of RUN_SCRIPTS) {
     copyFileSync(join(SCRIPTS_DIR, script), join(root, "scripts", script));
@@ -315,5 +317,27 @@ describe("run スクリプトが求める PowerShell の版", { timeout: 60_000 
     expect(`${done.stdout}${done.stderr}`).toContain("ScriptRequiresUnmatchedPSVersion");
     expect(done.status).toBe(1);
     expect(readPnpmCalls(scene)).toEqual([]);
+  });
+});
+
+describe.skipIf(!CAN_RUN_SCRIPTS)("[ ] を含むパスの run スクリプト", { timeout: 60_000 }, () => {
+  // Set-Location, Test-Path, Get-Content は既定で [ ] をワイルドカードと読む。Set-Location は失敗し、Test-Path は
+  // ファイルがあっても false を返すので、.env を読まないまま進む経路もある。値が渡ったことまで確かめる。
+  const BRACKET_DIR = "work[2026]";
+
+  it("run_dev.ps1 は .env の上に .env.dev を重ねて起動する", () => {
+    const scene = makeScene(["REDIS_STREAM_KEY=aibyss:events"], ["REDIS_STREAM_KEY=aibyss:events-dev"], BRACKET_DIR);
+    const call = expectStarted(scene, runScript(scene, "run_dev.ps1"));
+    expect(call.REDIS_STREAM_KEY).toBe("aibyss:events-dev");
+    expect(call.V2_HUD_PORT).toBe(DUMMY_PORT);
+    expect(call.REDIS_URL).toBe(CLOSED_REDIS_URL);
+  });
+
+  it("run_prod.ps1 は .env を読んで起動する", () => {
+    const scene = makeScene(["REDIS_STREAM_KEY=aibyss:events"], null, BRACKET_DIR);
+    const call = expectStarted(scene, runScript(scene, "run_prod.ps1"));
+    expect(call.REDIS_STREAM_KEY).toBe("aibyss:events");
+    expect(call.V2_HUD_PORT).toBe(DUMMY_PORT);
+    expect(call.REDIS_URL).toBe(CLOSED_REDIS_URL);
   });
 });
