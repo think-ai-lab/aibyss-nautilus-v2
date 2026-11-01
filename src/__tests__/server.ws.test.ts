@@ -10,12 +10,15 @@
  * - 非 /ws path への upgrade request は socket destroy (= fd leak 防止)
  * - broadcast 関数で接続済み全クライアントに message が同報される
  * - close 後にクライアントが wsClients から削除される
+ * - 生存確認 (= pong を返さない相手を 2 周期で切る。sweepWsClients を直接呼ぶので時間に頼らない)
  *
  * 実 Redis Consumer ループ + L2 publish の統合は範囲外 (= E2E 実走で確認)。
  */
 
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import type { AddressInfo } from "node:net";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
+import { randomBytes } from "node:crypto";
+import { EventEmitter, once } from "node:events";
+import { connect, type AddressInfo, type Socket } from "node:net";
 import { WebSocket as WSClient } from "ws";
 import { server, broadcast } from "../server.js";
 import type { EventEnvelope } from "../events.js";
@@ -164,5 +167,150 @@ describe("server WebSocket (Phase 0.5-L)", () => {
     expect(received2.length).toBe(1);
 
     ws2.close();
+  });
+});
+
+describe("WebSocket の生存確認 (sweepWsClients)", () => {
+  let mod: typeof import("../server.js");
+  let port = 0;
+  // テストが途中で失敗しても server.close が待ち続けないよう、開いた接続は afterEach で必ず閉じる。
+  const closeConnections: Array<() => void> = [];
+
+  // WHY: 前のテストの接続が数に混ざらないよう、module を読み直して接続の一覧を空から始める。
+  beforeEach(async () => {
+    vi.stubEnv("REDIS_URL", "");
+    vi.resetModules();
+    mod = await import("../server.js");
+    await new Promise<void>((resolve) => {
+      mod.server.listen(0, "127.0.0.1", resolve);
+    });
+    port = (mod.server.address() as AddressInfo).port;
+  });
+
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    closeConnections.splice(0).forEach((close) => close());
+    await new Promise<void>((resolve, reject) => {
+      mod.server.close((err) => (err ? reject(err) : resolve()));
+    });
+  });
+
+  /** /health の本文から ws_clients だけを取り出す。 */
+  async function fetchWsClients(): Promise<unknown> {
+    const res = await fetch(`http://127.0.0.1:${port}/health`);
+    return ((await res.json()) as { ws_clients: unknown }).ws_clients;
+  }
+
+  /**
+   * ハンドシェイクだけして、その後は何も返さない生ソケットで /ws へ繋ぐ。
+   *
+   * WHY: ws のクライアントは ping へ自動で pong を返すので、FIN を送らずに消えた相手
+   *      (スリープした PC など) を再現できない。
+   *
+   * @returns 繋いだソケット
+   */
+  async function connectSilentSocket(): Promise<Socket> {
+    const socket = connect(port, "127.0.0.1");
+    socket.on("error", () => {});
+    closeConnections.push(() => socket.destroy());
+    socket.write(
+      `GET /ws HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
+        `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+    );
+    await once(socket, "data");
+    return socket;
+  }
+
+  /**
+   * ping と terminate の呼び出しを記録する偽のクライアントを接続処理へ渡す。
+   *
+   * @param remoteAddress 接続元のアドレス
+   * @param readyState クライアントの状態 (既定は OPEN)
+   * @returns 偽のクライアント
+   */
+  function connectFakeClient(remoteAddress: string, readyState: number = WSClient.OPEN) {
+    const ws = Object.assign(new EventEmitter(), { readyState, ping: vi.fn(), terminate: vi.fn() });
+    mod.wss.emit("connection", ws, { socket: { remoteAddress } });
+    return ws;
+  }
+
+  it("生ソケットの無応答は 2 周期で切られ、pong を返す ws クライアントは残る", async () => {
+    const serverSide: WSClient[] = [];
+    mod.wss.on("connection", (ws) => serverSide.push(ws));
+    const alive = new WSClient(`ws://127.0.0.1:${port}/ws`);
+    closeConnections.push(() => alive.terminate());
+    await waitOpen(alive);
+    const silent = await connectSilentSocket();
+    expect(await fetchWsClients()).toEqual({ total: 2, loopback: 2, lan: 0 });
+
+    // 1 周期目は ping を送るだけで、まだ誰も消えない。pong の到着はイベントで待つ。
+    const firstPong = once(serverSide[0], "pong");
+    mod.sweepWsClients();
+    await firstPong;
+    expect(await fetchWsClients()).toEqual({ total: 2, loopback: 2, lan: 0 });
+
+    // 2 周期目で、答えなかった相手だけが一覧から消え、接続も実際に切られる。
+    const silentClosed = once(silent, "close");
+    const secondPong = once(serverSide[0], "pong");
+    mod.sweepWsClients();
+    expect(await fetchWsClients()).toEqual({ total: 1, loopback: 1, lan: 0 });
+    await Promise.all([silentClosed, secondPong]);
+
+    // 答え続ける相手は、次の周期でも残る。
+    mod.sweepWsClients();
+    expect(await fetchWsClients()).toEqual({ total: 1, loopback: 1, lan: 0 });
+    expect(alive.readyState).toBe(WSClient.OPEN);
+  });
+
+  it("LAN の相手が答えなければ lan の数から消える", async () => {
+    const client = connectFakeClient("192.0.2.10");
+
+    mod.sweepWsClients();
+    expect(client.ping).toHaveBeenCalledTimes(1);
+    expect(client.terminate).not.toHaveBeenCalled();
+    expect(await fetchWsClients()).toEqual({ total: 1, loopback: 0, lan: 1 });
+
+    mod.sweepWsClients();
+    expect(client.ping).toHaveBeenCalledTimes(1);
+    expect(client.terminate).toHaveBeenCalledTimes(1);
+    expect(await fetchWsClients()).toEqual({ total: 0, loopback: 0, lan: 0 });
+  });
+
+  it("毎周期 pong を返せば切られない", () => {
+    const client = connectFakeClient("192.0.2.10");
+    for (let cycle = 0; cycle < 3; cycle += 1) {
+      mod.sweepWsClients();
+      client.emit("pong");
+    }
+    expect(client.ping).toHaveBeenCalledTimes(3);
+    expect(client.terminate).not.toHaveBeenCalled();
+  });
+
+  it.each([WSClient.CONNECTING, WSClient.CLOSING, WSClient.CLOSED])(
+    "OPEN でない相手 (readyState %i) には ping も terminate もしない",
+    (readyState) => {
+      const client = connectFakeClient("192.0.2.10", readyState);
+      mod.sweepWsClients();
+      mod.sweepWsClients();
+      expect(client.ping).not.toHaveBeenCalled();
+      expect(client.terminate).not.toHaveBeenCalled();
+    },
+  );
+
+  // タイマーの中の例外はプロセスごと落とすので、1 つの接続の不調を HUD 全体へ広げない。
+  it("ping が例外を投げても残りの相手へ送り、投げた相手は次の周期で切る", () => {
+    const broken = connectFakeClient("192.0.2.10");
+    broken.ping.mockImplementation(() => {
+      throw new Error("socket is gone");
+    });
+    const healthy = connectFakeClient("192.0.2.11");
+
+    expect(() => mod.sweepWsClients()).not.toThrow();
+    expect(healthy.ping).toHaveBeenCalledTimes(1);
+
+    healthy.emit("pong");
+    mod.sweepWsClients();
+    expect(broken.terminate).toHaveBeenCalledTimes(1);
+    expect(healthy.terminate).not.toHaveBeenCalled();
   });
 });

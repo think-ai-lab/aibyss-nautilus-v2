@@ -102,12 +102,22 @@ const LOOPBACK_ADDRESSES = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 
 const wsClients = new Map<WSClient, WsClientOrigin>();
 
+// 生存確認の間隔。前の周期の ping に答えなかった相手を、次の周期で切る。
+// WHY: 相手が FIN を送らずに消えると (OBS の PC のスリープ、NIC の切り替えなど)、こちらから送るまで
+//      OS は気づかず OPEN のまま残る。発話のない配信前の点検では送信が起きないので、/health の接続数が
+//      繋がっていない PC を数え続ける。ブラウザは ping へ自動で pong を返すので、HTML の変更は要らない。
+const WS_HEARTBEAT_MS = 15_000;
+
+// ping を送って、まだ pong が返っていないクライアント。切断後に消し忘れないよう WeakSet で持つ。
+const awaitingPong = new WeakSet<WSClient>();
+
 // テストが任意の接続元からの接続を流し込めるよう export している (server.routes.test.ts)。
 export const wss = new WebSocketServer({ noServer: true });
 wss.on("connection", (ws, req) => {
   // remoteAddress は切断後に読めなくなるので、接続した時点で区分を決めて持っておく。
   const address = req.socket.remoteAddress;
   wsClients.set(ws, address !== undefined && LOOPBACK_ADDRESSES.has(address) ? "loopback" : "lan");
+  ws.on("pong", () => awaitingPong.delete(ws));
   ws.on("close", () => wsClients.delete(ws));
   ws.on("error", () => wsClients.delete(ws));
 });
@@ -134,6 +144,31 @@ function countWsClients(): WsClientCounts {
     counts[origin] += 1;
   }
   return counts;
+}
+
+/**
+ * 前の周期の ping に答えなかったクライアントを切り、残りへ ping を送る。
+ *
+ * main() がタイマーで WS_HEARTBEAT_MS ごとに呼ぶ。応答しない相手は 2 周期以内に一覧から消える。
+ * テストが時間に頼らず周期を進められるよう export している。
+ */
+export function sweepWsClients(): void {
+  for (const ws of wsClients.keys()) {
+    // 閉じる途中のものは close イベントで一覧から外れるので、ここでは触らない。
+    if (ws.readyState !== WSClient.OPEN) continue;
+    if (awaitingPong.has(ws)) {
+      wsClients.delete(ws);
+      ws.terminate();
+      continue;
+    }
+    awaitingPong.add(ws);
+    try {
+      ws.ping();
+    } catch {
+      // WHY: タイマーの中の例外はプロセスごと落とすので、1 つの接続の不調を HUD 全体へ広げない。
+      //      送れなかった相手は pong を返さないので、次の周期で切られる。
+    }
+  }
 }
 
 export function broadcast(caption: EventEnvelope): void {
@@ -427,6 +462,8 @@ async function main(): Promise<void> {
   server.listen(PORT, HOST, () => {
     console.log(`[v2] HUD サーバ起動: http://${HOST}:${PORT}`);
   });
+  // unref: このタイマーだけが残ってプロセスの終了を止めないようにする。
+  setInterval(sweepWsClients, WS_HEARTBEAT_MS).unref();
 
   if (!REDIS_URL) {
     console.warn("[v2] REDIS_URL が未設定のため Redis Consumer を無効化します");
