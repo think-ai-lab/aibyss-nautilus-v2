@@ -13,6 +13,7 @@
  * - /health の ws_clients の数え方 (= loopback と LAN の別、OPEN だけを数える)
  * - / の HTML (= /ws で受信し、本文を HTML として解釈せずに字幕へ出す)
  * - V2_HUD_HOST の読み替え (= 空と localhost は 127.0.0.1)
+ * - REDIS_URL の画面への出し方 (= 認証の部分を出さない。読めない URL は値を出さない)
  *
  * 実 Redis 接続はテストしない (= unit テスト範囲外、E2E 実走で確認)。
  */
@@ -20,9 +21,10 @@
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import type { AddressInfo } from "node:net";
+import { inspect } from "node:util";
 import { runInNewContext } from "node:vm";
 import { WebSocket as WSClient } from "ws";
-import { server, evaluateHealth, resolveHudHost } from "../server.js";
+import { server, evaluateHealth, redactRedisUrl, resolveHudHost } from "../server.js";
 
 let baseUrl = "";
 
@@ -412,6 +414,42 @@ describe("resolveHudHost", () => {
     ["192.0.2.10", "192.0.2.10"],
   ])("明示のアドレス %j → %j", (raw, expected) => {
     expect(resolveHudHost(raw)).toBe(expected);
+  });
+});
+
+describe("redactRedisUrl", () => {
+  it.each([
+    ["redis://127.0.0.1:6379", "redis://127.0.0.1:6379"],
+    ["redis://:MARKER@127.0.0.1:6379", "redis://127.0.0.1:6379"],
+    ["redis://MARKER:MARKER@redis.example:6380", "redis://redis.example:6380"],
+    ["rediss://:MARKER%40@redis.example:6380", "rediss://redis.example:6380"],
+    ["redis://:MARKER@[::1]:6379", "redis://[::1]:6379"],
+    // URL の書き方を間違えると、パスワードの一部がパスやクエリへ入ることがある。
+    ["redis://127.0.0.1:6379/MARKER?MARKER#MARKER", "redis://127.0.0.1:6379"],
+  ])("%s → %s", (raw, expected) => {
+    expect(redactRedisUrl(raw)).toBe(expected);
+  });
+
+  // パスワードに / や # をそのまま書くと URL として読めず、値を丸ごと出すと秘匿値が画面へ残る。
+  it.each([["redis://:MARK/ER@127.0.0.1:6379"], ["redis://:MARK#ER@127.0.0.1:6379"], ["MARKER"], ["MARKER:abc"], [""]])(
+    "読めない %j は値を出さない",
+    (raw) => {
+      const shown = redactRedisUrl(raw);
+      expect(shown).not.toContain("MARK");
+      expect(shown).not.toContain("ER");
+      expect(shown.length).toBeGreaterThan(0);
+    },
+  );
+
+  it("読めない URL は createClient へ渡さず、起動失敗のログへ値を出さない", async () => {
+    // 実物の createClient は URL を読めないと、値を input に入れた TypeError を投げる (接続はしない)。
+    const { mod } = await startFreshServer("redis://:MARK/ER@127.0.0.1:1");
+    const err: unknown = await mod.startRedis().then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(Error);
+    expect(inspect(err)).not.toContain("MARK/ER");
   });
 });
 

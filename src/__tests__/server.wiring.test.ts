@@ -257,6 +257,20 @@ describe("/health の配線 (redis だけ偽物)", () => {
     expect(await readHealth()).toMatchObject({ status: 503, body: { consumer: "stopped" } });
   });
 
+  it("接続完了のログに認証の部分を出さず、接続には元の URL を使う", async () => {
+    const url = "redis://user:MARKER@127.0.0.1:1";
+    const mod = await importServer(url);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    await mod.startRedis();
+
+    const printed = log.mock.calls.flat().join(" ");
+    expect(printed).toContain("Redis 接続完了");
+    expect(printed).toContain("redis://127.0.0.1:1");
+    expect(printed).not.toContain("MARKER");
+    expect(fake.state.clients.map((c) => c.url)).toEqual([url, url]);
+  });
+
   // リスナがないと EventEmitter が例外を投げ、Redis の一時的な切断でプロセスごと落ちる。
   it.each([
     ["sub", 0],
