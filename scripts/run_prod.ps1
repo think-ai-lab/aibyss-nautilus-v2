@@ -1,3 +1,4 @@
+#Requires -Version 7.5
 # ──────────────────────────────────────────────────────────────
 # Nautilus V2 — prod プロファイル起動スクリプト
 # ──────────────────────────────────────────────────────────────
@@ -13,6 +14,9 @@
 #   未設定は V2 の既定の 'aibyss:events' へ向くので通す。
 #
 # 前提:
+#   - PowerShell 7.5 以上 (pwsh)。REDIS_STREAM_KEY= の検査には空の値の環境変数が要る (7.4 以前は空の値を入れると
+#     環境変数ごと消え、未設定に見えて検査を通る)。5.1 ではこのファイルが読めず文字化けした構文エラーになるので、
+#     先頭の #Requires で原因を伝えて止める
 #   - Redis が起動中 (aibyss-workspace で docker compose up -d redis)
 #   - .env が存在する (cp .env.example .env)
 #   - .env で REDIS_STREAM_KEY=aibyss:events になっていること

@@ -14,6 +14,7 @@
  * 検証範囲:
  * - run_dev: REDIS_STREAM_KEY が未設定、空、空白だけ、本番の値なら起動しない
  * - run_prod: REDIS_STREAM_KEY が空、空白だけ、dev の値なら起動しない。未設定は既定の本番へ向くので起動する
+ * - PowerShell の版: 1 行目で 7.5 以上を求め、Windows PowerShell では版が違うと伝えて止まる
  */
 
 import { afterEach, describe, expect, it } from "vitest";
@@ -67,6 +68,16 @@ function canRunScripts(): boolean {
 }
 
 const CAN_RUN_SCRIPTS = canRunScripts();
+
+/**
+ * Windows PowerShell (5.1) があるかを調べる。
+ *
+ * @returns 流せるなら true
+ */
+function hasWindowsPowerShell(): boolean {
+  if (process.platform !== "win32") return false;
+  return spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", "exit 0"], { windowsHide: true }).status === 0;
+}
 
 /** 写しのリポ 1 つ分。 */
 interface Scene {
@@ -280,5 +291,29 @@ describe.skipIf(!CAN_RUN_SCRIPTS)("run_prod.ps1 の REDIS_STREAM_KEY の検査",
   it(".env がない → 起動しない", () => {
     const scene = makeScene(null, ["REDIS_STREAM_KEY=aibyss:events"]);
     expectStopped(scene, runScript(scene, "run_prod.ps1"));
+  });
+});
+
+describe("run スクリプトが求める PowerShell の版", { timeout: 60_000 }, () => {
+  // 流さなくても分かる約束なので、pwsh がない環境でも確かめる。
+  // WHY: 7.5 は空の値の環境変数を残す最初の版。古い版では REDIS_STREAM_KEY= が未設定に見え、run_prod の検査を通る。
+  it.each(RUN_SCRIPTS)("%s の 1 行目は #Requires -Version 7.5", (script) => {
+    const [firstLine] = readFileSync(join(SCRIPTS_DIR, script), "utf8").split(/\r?\n/);
+    expect(firstLine).toBe("#Requires -Version 7.5");
+  });
+
+  // WHY: BOM のない UTF-8 を日本語の Windows の 5.1 は Shift_JIS と読むので、#Requires がなければ文字化けした
+  //      構文エラーだけが出て、原因が版だと分からない。
+  it.skipIf(!hasWindowsPowerShell()).each(RUN_SCRIPTS)("%s を Windows PowerShell で開くと版が違うと伝えて止まる", (script) => {
+    const scene = makeScene([], ["REDIS_STREAM_KEY=aibyss:events-dev"]);
+    const done = spawnSync(
+      "powershell",
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", join(scene.root, "scripts", script)],
+      { cwd: scene.root, env: childEnv(scene), encoding: "utf8", timeout: 60_000, windowsHide: true },
+    );
+    // 文面は OS の言語で変わるので、エラーの識別子で確かめる。
+    expect(`${done.stdout}${done.stderr}`).toContain("ScriptRequiresUnmatchedPSVersion");
+    expect(done.status).toBe(1);
+    expect(readPnpmCalls(scene)).toEqual([]);
   });
 });
