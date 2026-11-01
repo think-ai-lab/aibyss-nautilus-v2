@@ -4,6 +4,7 @@
  * - GET /        → public/index.html
  * - GET /ws      → WebSocket (= Phase 0.5-L、per-origin 接続上限 6 突破用、
  *                  bubble.html + status.html の両方が接続)
+ * - GET /health  → Redis の接続と Consumer ループの生死 (起動の点検が読む)
  * - Redis Streams Consumer: tts.done を購読 → hud.caption を生成・publish
  */
 
@@ -18,7 +19,7 @@ import {
   normalizeBubbleCategory,
   type EventEnvelope,
 } from "./events.js";
-import { ensureConsumerGroup, publishEvent } from "./bus.js";
+import { ensureConsumerGroup, publishEvent, type RedisClient } from "./bus.js";
 
 // WHY: Windows の localhost は ::1 を先に試すので、IPv4 だけで待ち受ける Redis だと接続ごとに
 //      約 2 秒失う。loopback の IPv4 を直接指す。
@@ -193,6 +194,63 @@ async function startConsumeLoop(
   }
 }
 
+// ── /health ──────────────────────────────────────────────────────
+
+// WHY: /health から接続の生死を読むため、main() のローカルではなくモジュール変数に置く。
+//      REDIS_URL が空のときと、main() を呼ばないテストの中では null のまま。
+let subClient: RedisClient | null = null;
+let pubClient: RedisClient | null = null;
+
+// startConsumeLoop は例外でしか抜けないので、開始時に立てて例外で下ろせば実際の生死と一致する。
+let consumerRunning = false;
+
+/** /health の判定に使う材料。 */
+export interface HealthInputs {
+  /** REDIS_URL が空でないか。空は Consumer を動かさない設定で、異常ではない。 */
+  redisEnabled: boolean;
+  /** 購読側の接続がコマンドを受けられる状態か (接続待ちと再接続中は false)。 */
+  subReady: boolean;
+  /** 発行側の接続がコマンドを受けられる状態か (接続待ちと再接続中は false)。 */
+  pubReady: boolean;
+  /** Consumer ループが動いているか。 */
+  consumerRunning: boolean;
+}
+
+/** /health の JSON 本文。 */
+export type HealthBody =
+  | { status: "disabled" | "ok" }
+  | {
+      status: "degraded";
+      redis: { sub: boolean; pub: boolean };
+      consumer: "running" | "stopped";
+    };
+
+/**
+ * /health の HTTP ステータスと本文を材料から決める。
+ *
+ * WHY: 判定を副作用のない関数に分け、実 Redis がなくても全分岐をテストで通せるようにしている。
+ *
+ * @param inputs 判定の材料
+ * @returns 字幕を届けられる状態 (または Redis を使わない設定) なら 200、それ以外は 503。
+ *   起動の点検は listen しているだけのサーバを成功と誤認しないよう、この HTTP ステータスで判定する。
+ */
+export function evaluateHealth(inputs: HealthInputs): { httpStatus: 200 | 503; body: HealthBody } {
+  if (!inputs.redisEnabled) {
+    return { httpStatus: 200, body: { status: "disabled" } };
+  }
+  if (inputs.subReady && inputs.pubReady && inputs.consumerRunning) {
+    return { httpStatus: 200, body: { status: "ok" } };
+  }
+  return {
+    httpStatus: 503,
+    body: {
+      status: "degraded",
+      redis: { sub: inputs.subReady, pub: inputs.pubReady },
+      consumer: inputs.consumerRunning ? "running" : "stopped",
+    },
+  };
+}
+
 // ── HTTP サーバ ──────────────────────────────────────────────────
 
 // Phase 0.5-H: server.ts を test 側から import 可能にするため export (= server.routes.test.ts で
@@ -236,6 +294,21 @@ export const server = createServer((req, res) => {
     return;
   }
 
+  if (req.url === "/health") {
+    const { httpStatus, body } = evaluateHealth({
+      redisEnabled: Boolean(REDIS_URL),
+      subReady: subClient?.isReady ?? false,
+      pubReady: pubClient?.isReady ?? false,
+      consumerRunning,
+    });
+    res.writeHead(httpStatus, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+    });
+    res.end(JSON.stringify(body));
+    return;
+  }
+
   res.writeHead(404);
   res.end("Not Found");
 });
@@ -267,8 +340,10 @@ async function main(): Promise<void> {
     return;
   }
 
-  const subClient = createClient({ url: REDIS_URL });
-  const pubClient = createClient({ url: REDIS_URL });
+  // WHY: 接続の完了を待つ前にモジュール変数へ入れる。Redis が落ちていると connect() は再試行を
+  //      続けて戻らないので、その間も /health が「未接続」を答えられるようにする。
+  subClient = createClient({ url: REDIS_URL });
+  pubClient = createClient({ url: REDIS_URL });
 
   subClient.on("error", (err) => console.error("[v2] Redis sub エラー:", err));
   pubClient.on("error", (err) => console.error("[v2] Redis pub エラー:", err));
@@ -277,7 +352,9 @@ async function main(): Promise<void> {
   await pubClient.connect();
   console.log("[v2] Redis 接続完了:", REDIS_URL);
 
+  consumerRunning = true;
   startConsumeLoop(subClient, pubClient).catch((err) => {
+    consumerRunning = false;
     console.error("[v2] Consumer ループ異常終了:", err);
     process.exit(1);
   });

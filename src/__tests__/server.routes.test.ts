@@ -1,5 +1,5 @@
 /**
- * server.routes.test.ts — Phase 0.5-H: bubble 8 routes の HTTP 検証
+ * server.routes.test.ts — bubble 8 routes と /health の HTTP 検証
  *
  * server.ts の `server` const を ephemeral port (`.listen(0)`) で bind し、
  * fetch で各 URL を叩いて status code + Content-Type + body 先頭を検証する。
@@ -9,15 +9,45 @@
  *   /bubble/status/{mimi,chisame,sakura,octamaid}, /bubble/content) → 200
  * - 旧 /bubble / /bubble.html → 404 (= Phase 0.5-H で物理削除済)
  * - 不正 URL (= 除外キャラ raisehand / 未知 usage / missing character 等) → 404
+ * - /health の状態ごとの応答 (= Redis 未接続、REDIS_URL が空、判定の全分岐)
  *
- * 実 SSE 接続 / Redis 接続はテストしない (= unit テスト範囲外、E2E 実走で確認)。
+ * 実 Redis 接続はテストしない (= unit テスト範囲外、E2E 実走で確認)。
  */
 
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
 import type { AddressInfo } from "node:net";
-import { server } from "../server.js";
+import { server, evaluateHealth } from "../server.js";
 
 let baseUrl = "";
+
+type ServerModule = typeof import("../server.js");
+
+// 「Redis を使う設定だが繋がっていない」を作るための REDIS_URL。vitest の中では main() が走らず
+// 接続自体をしないが、万一 guard が外れても本物の Redis へ届かないよう閉じたポートを指す。
+const UNREACHABLE_REDIS_URL = "redis://127.0.0.1:1";
+
+const freshServers: ServerModule["server"][] = [];
+
+/**
+ * REDIS_URL を指定して server.ts を読み直し、ephemeral port で待ち受ける。
+ *
+ * WHY: server.ts は REDIS_URL を import 時に定数へ読むので、値ごとに module を作り直す。
+ *      テストを流す環境の REDIS_URL に結果を左右させないためでもある。
+ *
+ * @param redisUrl この module に読ませる REDIS_URL
+ * @returns 読み直した module と、待ち受け先の URL
+ */
+async function startFreshServer(redisUrl: string): Promise<{ mod: ServerModule; freshBaseUrl: string }> {
+  vi.stubEnv("REDIS_URL", redisUrl);
+  vi.resetModules();
+  const mod = await import("../server.js");
+  freshServers.push(mod.server);
+  await new Promise<void>((resolve) => {
+    mod.server.listen(0, "127.0.0.1", resolve);
+  });
+  const { port } = mod.server.address() as AddressInfo;
+  return { mod, freshBaseUrl: `http://127.0.0.1:${port}` };
+}
 
 beforeAll(async () => {
   await new Promise<void>((resolve) => {
@@ -119,5 +149,67 @@ describe("server bubble routes (Phase 0.5-H)", () => {
   it("/bubble/content/extra (= 余計なセグメント) → 404", async () => {
     const res = await fetch(`${baseUrl}/bubble/content/extra`);
     expect(res.status).toBe(404);
+  });
+});
+
+describe("GET /health", () => {
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    await Promise.all(
+      freshServers.splice(0).map(
+        (s) =>
+          new Promise<void>((resolve, reject) => {
+            s.close((err) => (err ? reject(err) : resolve()));
+          }),
+      ),
+    );
+  });
+
+  it("Redis 未接続 → 503 + degraded (= listen しているだけでは成功にしない)", async () => {
+    const { freshBaseUrl } = await startFreshServer(UNREACHABLE_REDIS_URL);
+    const res = await fetch(`${freshBaseUrl}/health`);
+    expect(res.status).toBe(503);
+    expect(res.headers.get("content-type")).toContain("application/json");
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(await res.json()).toEqual({
+      status: "degraded",
+      redis: { sub: false, pub: false },
+      consumer: "stopped",
+    });
+  });
+
+  it("REDIS_URL が空 → 200 + disabled (= Consumer を動かさない設定は異常ではない)", async () => {
+    const { freshBaseUrl } = await startFreshServer("");
+    const res = await fetch(`${freshBaseUrl}/health`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ status: "disabled" });
+  });
+
+  it("sub と pub がどちらも ready で Consumer が動いている → 200 + ok", () => {
+    expect(
+      evaluateHealth({ redisEnabled: true, subReady: true, pubReady: true, consumerRunning: true }),
+    ).toEqual({ httpStatus: 200, body: { status: "ok" } });
+  });
+
+  // どれか 1 つでも欠けたら字幕は届かないので、1 つずつ落として 503 になることを確かめる。
+  it.each([
+    ["sub が未接続", { subReady: false, pubReady: true, consumerRunning: true }, "running"],
+    ["pub が未接続", { subReady: true, pubReady: false, consumerRunning: true }, "running"],
+    ["Consumer が停止", { subReady: true, pubReady: true, consumerRunning: false }, "stopped"],
+  ] as const)("%s → 503 + degraded", (_label, inputs, consumer) => {
+    expect(evaluateHealth({ redisEnabled: true, ...inputs })).toEqual({
+      httpStatus: 503,
+      body: {
+        status: "degraded",
+        redis: { sub: inputs.subReady, pub: inputs.pubReady },
+        consumer,
+      },
+    });
+  });
+
+  it("REDIS_URL が空なら接続の状態を見ない", () => {
+    expect(
+      evaluateHealth({ redisEnabled: false, subReady: false, pubReady: false, consumerRunning: false }),
+    ).toEqual({ httpStatus: 200, body: { status: "disabled" } });
   });
 });
