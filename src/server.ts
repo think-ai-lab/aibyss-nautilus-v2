@@ -382,10 +382,27 @@ server.on("upgrade", (req, socket, head) => {
 
 // ── 起動 ─────────────────────────────────────────────────────────
 
+/**
+ * V2_HUD_HOST の値から、実際に待ち受けるアドレスを決める。
+ *
+ * WHY: HUD は認証なしなので、既定は同じ機械からだけ見える loopback にする。OBS を別の PC で
+ *      動かすときだけ .env で V2_HUD_HOST=0.0.0.0 を指定し、Firewall で受信元を絞る。
+ *      空は未指定と同じに扱う。空のまま listen へ渡すと Node は全 NIC で待ち受けるので、値を消した
+ *      だけで HUD が LAN へ出てしまう。
+ *      localhost は 127.0.0.1 へ読み替える。Node は ::1 へ解決することがあり、そうなると 127.0.0.1 を
+ *      見る起動の点検から、動いている V2 が止まって見える。
+ *
+ * @param raw V2_HUD_HOST の値 (未設定は undefined)
+ * @returns listen へ渡すアドレス
+ */
+export function resolveHudHost(raw: string | undefined): string {
+  const host = raw?.trim();
+  if (!host || host.toLowerCase() === "localhost") return "127.0.0.1";
+  return host;
+}
+
 async function main(): Promise<void> {
-  // WHY: HUD は認証なしなので、既定は同じ機械からだけ見える loopback にする。OBS を別の PC で
-  //      動かすときだけ .env で V2_HUD_HOST=0.0.0.0 を指定し、Firewall で受信元を絞る。
-  const HOST = process.env.V2_HUD_HOST ?? "127.0.0.1";
+  const HOST = resolveHudHost(process.env.V2_HUD_HOST);
   server.listen(PORT, HOST, () => {
     console.log(`[v2] HUD サーバ起動: http://${HOST}:${PORT}`);
   });

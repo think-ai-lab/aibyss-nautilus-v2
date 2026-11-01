@@ -12,6 +12,7 @@
  * - /health の状態ごとの応答 (= Redis 未接続、REDIS_URL が空、判定の全分岐)
  * - /health の ws_clients の数え方 (= loopback と LAN の別、OPEN だけを数える)
  * - / の HTML (= /ws で受信し、本文を HTML として解釈せずに字幕へ出す)
+ * - V2_HUD_HOST の読み替え (= 空と localhost は 127.0.0.1)
  *
  * 実 Redis 接続はテストしない (= unit テスト範囲外、E2E 実走で確認)。
  */
@@ -21,7 +22,7 @@ import { EventEmitter } from "node:events";
 import type { AddressInfo } from "node:net";
 import { runInNewContext } from "node:vm";
 import { WebSocket as WSClient } from "ws";
-import { server, evaluateHealth } from "../server.js";
+import { server, evaluateHealth, resolveHudHost } from "../server.js";
 
 let baseUrl = "";
 
@@ -371,6 +372,26 @@ describe("GET /health の ws_clients", () => {
     connectFakeClient(mod, "192.0.2.10");
     const res = await fetch(`${freshBaseUrl}/health`);
     expect(await res.text()).not.toContain("192.0.2.10");
+  });
+});
+
+describe("resolveHudHost", () => {
+  // 空を listen へそのまま渡すと全 NIC で待ち受けるので、値を消しただけで認証のない HUD が LAN へ出る。
+  it.each([[undefined], [""], ["  "]])("未指定の %j → 127.0.0.1", (raw) => {
+    expect(resolveHudHost(raw)).toBe("127.0.0.1");
+  });
+
+  // Node は localhost を ::1 へ解決することがあり、127.0.0.1 を見る起動の点検と食い違う。
+  it.each([["localhost"], [" localhost "], ["LOCALHOST"]])("%j → 127.0.0.1", (raw) => {
+    expect(resolveHudHost(raw)).toBe("127.0.0.1");
+  });
+
+  it.each([
+    ["0.0.0.0", "0.0.0.0"],
+    [" 0.0.0.0 ", "0.0.0.0"],
+    ["192.0.2.10", "192.0.2.10"],
+  ])("明示のアドレス %j → %j", (raw, expected) => {
+    expect(resolveHudHost(raw)).toBe(expected);
   });
 });
 
