@@ -99,10 +99,17 @@
     function addLogEntry(event) {
       const el = document.createElement("div");
       el.className = "log-entry";
-      const text = (event.payload?.text ?? "").slice(0, 40);
-      el.innerHTML =
-        `<span class="log-type">${event.type}</span> `
-        + `<span class="log-text">${text}</span>`;
+
+      // WHY: 本文は LLM の応答や配信の発話に由来するので、タグに見える文字列が混ざりうる。
+      //      HTML として解釈させず、書かれたとおりの文字列として表示する。
+      const typeEl = document.createElement("span");
+      typeEl.className = "log-type";
+      typeEl.textContent = event.type;
+      const textEl = document.createElement("span");
+      textEl.className = "log-text";
+      textEl.textContent = (event.payload?.text ?? "").slice(0, 40);
+      el.append(typeEl, " ", textEl);
+
       logEntriesEl.prepend(el);
       while (logEntriesEl.children.length > MAX_LOG) {
         logEntriesEl.lastChild.remove();

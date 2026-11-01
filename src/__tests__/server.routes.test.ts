@@ -11,6 +11,7 @@
  * - 不正 URL (= 除外キャラ raisehand / 未知 usage / missing character 等) → 404
  * - /health の状態ごとの応答 (= Redis 未接続、REDIS_URL が空、判定の全分岐)
  * - /health の ws_clients の数え方 (= loopback と LAN の別、OPEN だけを数える)
+ * - / の HTML (= 本文を HTML として解釈しない)
  *
  * 実 Redis 接続はテストしない (= unit テスト範囲外、E2E 実走で確認)。
  */
@@ -336,5 +337,13 @@ describe("GET /health の ws_clients", () => {
     connectFakeClient(mod, "192.0.2.10");
     const res = await fetch(`${freshBaseUrl}/health`);
     expect(await res.text()).not.toContain("192.0.2.10");
+  });
+});
+
+describe("GET / (字幕 HUD)", () => {
+  it("本文を innerHTML へ入れない (= 字幕が HTML として解釈されない)", async () => {
+    const res = await fetch(`${baseUrl}/`);
+    expect(res.status).toBe(200);
+    expect(await res.text()).not.toContain("innerHTML");
   });
 });
