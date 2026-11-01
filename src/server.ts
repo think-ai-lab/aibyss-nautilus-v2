@@ -4,7 +4,7 @@
  * - GET /        → public/index.html
  * - GET /ws      → WebSocket (= Phase 0.5-L、per-origin 接続上限 6 突破用、
  *                  bubble.html + status.html の両方が接続)
- * - GET /health  → Redis の接続と Consumer ループの生死 (起動の点検が読む)
+ * - GET /health  → Redis の接続と Consumer ループの生死、WebSocket の接続数 (起動の点検が読む)
  * - Redis Streams Consumer: tts.done を購読 → hud.caption を生成・publish
  */
 
@@ -91,20 +91,56 @@ const ALLOWED_BUBBLE_ROUTES = new Set<string>([
 // Phase 0.5-L: WebSocket クライアント管理。Chromium per-origin HTTP 接続上限 6 が
 // 8 sources で抵触する事象 (= 旧 SSE 設計) に対し、上限 255 の WebSocket に移行。
 // L-5 で旧 SSE 経路 + sseClients を物理削除済 (= bubble.html / status.html とも WS 化)。
-const wsClients = new Set<WSClient>();
-const wss = new WebSocketServer({ noServer: true });
-wss.on("connection", (ws) => {
-  wsClients.add(ws);
+//
+// 接続元は /health で数えるために区分だけを持つ (OBS の PC が繋がっていないことを見つけるため)。
+// /health は認証なしで LAN に出るので、アドレス自体は持たない。
+type WsClientOrigin = "loopback" | "lan";
+
+// Node が loopback の接続元を報告するときの表記。::ffff: 付きは IPv6 で待ち受けたときの IPv4 接続。
+const LOOPBACK_ADDRESSES = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
+
+const wsClients = new Map<WSClient, WsClientOrigin>();
+
+// テストが任意の接続元からの接続を流し込めるよう export している (server.routes.test.ts)。
+export const wss = new WebSocketServer({ noServer: true });
+wss.on("connection", (ws, req) => {
+  // remoteAddress は切断後に読めなくなるので、接続した時点で区分を決めて持っておく。
+  const address = req.socket.remoteAddress;
+  wsClients.set(ws, address !== undefined && LOOPBACK_ADDRESSES.has(address) ? "loopback" : "lan");
   ws.on("close", () => wsClients.delete(ws));
   ws.on("error", () => wsClients.delete(ws));
 });
+
+/** /health が返す WebSocket クライアントの数。 */
+export interface WsClientCounts {
+  total: number;
+  loopback: number;
+  lan: number;
+}
+
+/**
+ * 開いている WebSocket クライアントを接続元の区分ごとに数える。
+ *
+ * WHY: 閉じる途中のものまで数えると、OBS の PC が切れた直後も繋がっているように見える。
+ *
+ * @returns OPEN のクライアントの数
+ */
+function countWsClients(): WsClientCounts {
+  const counts: WsClientCounts = { total: 0, loopback: 0, lan: 0 };
+  for (const [ws, origin] of wsClients) {
+    if (ws.readyState !== WSClient.OPEN) continue;
+    counts.total += 1;
+    counts[origin] += 1;
+  }
+  return counts;
+}
 
 export function broadcast(caption: EventEnvelope): void {
   const data = JSON.stringify(caption);
   // WebSocket 経路 (= Phase 0.5-L 唯一の broadcast 経路)。 readyState ガード +
   // send try/catch で broadcast 中の close race を防衛、CLOSING/CLOSED は skip +
   // 例外時は wsClients から削除して loop 続行。
-  for (const ws of wsClients) {
+  for (const ws of wsClients.keys()) {
     if (ws.readyState !== WSClient.OPEN) continue;
     try {
       ws.send(data);
@@ -214,15 +250,18 @@ export interface HealthInputs {
   pubReady: boolean;
   /** Consumer ループが動いているか。 */
   consumerRunning: boolean;
+  /** 開いている WebSocket クライアントの数。判定には使わず、そのまま本文に載せる。 */
+  wsClients: WsClientCounts;
 }
 
 /** /health の JSON 本文。 */
 export type HealthBody =
-  | { status: "disabled" | "ok" }
+  | { status: "disabled" | "ok"; ws_clients: WsClientCounts }
   | {
       status: "degraded";
       redis: { sub: boolean; pub: boolean };
       consumer: "running" | "stopped";
+      ws_clients: WsClientCounts;
     };
 
 /**
@@ -236,10 +275,10 @@ export type HealthBody =
  */
 export function evaluateHealth(inputs: HealthInputs): { httpStatus: 200 | 503; body: HealthBody } {
   if (!inputs.redisEnabled) {
-    return { httpStatus: 200, body: { status: "disabled" } };
+    return { httpStatus: 200, body: { status: "disabled", ws_clients: inputs.wsClients } };
   }
   if (inputs.subReady && inputs.pubReady && inputs.consumerRunning) {
-    return { httpStatus: 200, body: { status: "ok" } };
+    return { httpStatus: 200, body: { status: "ok", ws_clients: inputs.wsClients } };
   }
   return {
     httpStatus: 503,
@@ -247,6 +286,7 @@ export function evaluateHealth(inputs: HealthInputs): { httpStatus: 200 | 503; b
       status: "degraded",
       redis: { sub: inputs.subReady, pub: inputs.pubReady },
       consumer: inputs.consumerRunning ? "running" : "stopped",
+      ws_clients: inputs.wsClients,
     },
   };
 }
@@ -300,6 +340,7 @@ export const server = createServer((req, res) => {
       subReady: subClient?.isReady ?? false,
       pubReady: pubClient?.isReady ?? false,
       consumerRunning,
+      wsClients: countWsClients(),
     });
     res.writeHead(httpStatus, {
       "Content-Type": "application/json; charset=utf-8",

@@ -10,12 +10,15 @@
  * - 旧 /bubble / /bubble.html → 404 (= Phase 0.5-H で物理削除済)
  * - 不正 URL (= 除外キャラ raisehand / 未知 usage / missing character 等) → 404
  * - /health の状態ごとの応答 (= Redis 未接続、REDIS_URL が空、判定の全分岐)
+ * - /health の ws_clients の数え方 (= loopback と LAN の別、OPEN だけを数える)
  *
  * 実 Redis 接続はテストしない (= unit テスト範囲外、E2E 実走で確認)。
  */
 
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
+import { EventEmitter } from "node:events";
 import type { AddressInfo } from "node:net";
+import { WebSocket as WSClient } from "ws";
 import { server, evaluateHealth } from "../server.js";
 
 let baseUrl = "";
@@ -25,6 +28,8 @@ type ServerModule = typeof import("../server.js");
 // 「Redis を使う設定だが繋がっていない」を作るための REDIS_URL。vitest の中では main() が走らず
 // 接続自体をしないが、万一 guard が外れても本物の Redis へ届かないよう閉じたポートを指す。
 const UNREACHABLE_REDIS_URL = "redis://127.0.0.1:1";
+
+const NO_WS_CLIENTS = { total: 0, loopback: 0, lan: 0 };
 
 const freshServers: ServerModule["server"][] = [];
 
@@ -37,7 +42,9 @@ const freshServers: ServerModule["server"][] = [];
  * @param redisUrl この module に読ませる REDIS_URL
  * @returns 読み直した module と、待ち受け先の URL
  */
-async function startFreshServer(redisUrl: string): Promise<{ mod: ServerModule; freshBaseUrl: string }> {
+async function startFreshServer(
+  redisUrl: string,
+): Promise<{ mod: ServerModule; freshBaseUrl: string; freshWsUrl: string }> {
   vi.stubEnv("REDIS_URL", redisUrl);
   vi.resetModules();
   const mod = await import("../server.js");
@@ -46,8 +53,47 @@ async function startFreshServer(redisUrl: string): Promise<{ mod: ServerModule; 
     mod.server.listen(0, "127.0.0.1", resolve);
   });
   const { port } = mod.server.address() as AddressInfo;
-  return { mod, freshBaseUrl: `http://127.0.0.1:${port}` };
+  return {
+    mod,
+    freshBaseUrl: `http://127.0.0.1:${port}`,
+    freshWsUrl: `ws://127.0.0.1:${port}/ws`,
+  };
 }
+
+/**
+ * 指定の接続元から繋いだことにした偽のクライアントを server.ts の接続処理へ渡す。
+ *
+ * WHY: テストからは LAN の別の機械として繋げないので、接続処理が読む remoteAddress を差し替える。
+ *
+ * @param mod 接続先の module
+ * @param remoteAddress 接続元のアドレス
+ * @param readyState クライアントの状態 (既定は OPEN)
+ * @returns 偽のクライアント。readyState の書き換えと close / error の emit で切断を再現できる
+ */
+function connectFakeClient(mod: ServerModule, remoteAddress: string, readyState: number = WSClient.OPEN) {
+  const ws = Object.assign(new EventEmitter(), { readyState });
+  mod.wss.emit("connection", ws, { socket: { remoteAddress } });
+  return ws;
+}
+
+/** /health の本文から ws_clients だけを取り出す。 */
+async function fetchWsClients(url: string): Promise<unknown> {
+  const res = await fetch(`${url}/health`);
+  const body = (await res.json()) as { ws_clients: unknown };
+  return body.ws_clients;
+}
+
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  await Promise.all(
+    freshServers.splice(0).map(
+      (s) =>
+        new Promise<void>((resolve, reject) => {
+          s.close((err) => (err ? reject(err) : resolve()));
+        }),
+    ),
+  );
+});
 
 beforeAll(async () => {
   await new Promise<void>((resolve) => {
@@ -153,18 +199,6 @@ describe("server bubble routes (Phase 0.5-H)", () => {
 });
 
 describe("GET /health", () => {
-  afterEach(async () => {
-    vi.unstubAllEnvs();
-    await Promise.all(
-      freshServers.splice(0).map(
-        (s) =>
-          new Promise<void>((resolve, reject) => {
-            s.close((err) => (err ? reject(err) : resolve()));
-          }),
-      ),
-    );
-  });
-
   it("Redis 未接続 → 503 + degraded (= listen しているだけでは成功にしない)", async () => {
     const { freshBaseUrl } = await startFreshServer(UNREACHABLE_REDIS_URL);
     const res = await fetch(`${freshBaseUrl}/health`);
@@ -175,6 +209,7 @@ describe("GET /health", () => {
       status: "degraded",
       redis: { sub: false, pub: false },
       consumer: "stopped",
+      ws_clients: NO_WS_CLIENTS,
     });
   });
 
@@ -182,13 +217,19 @@ describe("GET /health", () => {
     const { freshBaseUrl } = await startFreshServer("");
     const res = await fetch(`${freshBaseUrl}/health`);
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ status: "disabled" });
+    expect(await res.json()).toEqual({ status: "disabled", ws_clients: NO_WS_CLIENTS });
   });
 
   it("sub と pub がどちらも ready で Consumer が動いている → 200 + ok", () => {
     expect(
-      evaluateHealth({ redisEnabled: true, subReady: true, pubReady: true, consumerRunning: true }),
-    ).toEqual({ httpStatus: 200, body: { status: "ok" } });
+      evaluateHealth({
+        redisEnabled: true,
+        subReady: true,
+        pubReady: true,
+        consumerRunning: true,
+        wsClients: NO_WS_CLIENTS,
+      }),
+    ).toEqual({ httpStatus: 200, body: { status: "ok", ws_clients: NO_WS_CLIENTS } });
   });
 
   // どれか 1 つでも欠けたら字幕は届かないので、1 つずつ落として 503 になることを確かめる。
@@ -197,19 +238,103 @@ describe("GET /health", () => {
     ["pub が未接続", { subReady: true, pubReady: false, consumerRunning: true }, "running"],
     ["Consumer が停止", { subReady: true, pubReady: true, consumerRunning: false }, "stopped"],
   ] as const)("%s → 503 + degraded", (_label, inputs, consumer) => {
-    expect(evaluateHealth({ redisEnabled: true, ...inputs })).toEqual({
+    expect(evaluateHealth({ redisEnabled: true, wsClients: NO_WS_CLIENTS, ...inputs })).toEqual({
       httpStatus: 503,
       body: {
         status: "degraded",
         redis: { sub: inputs.subReady, pub: inputs.pubReady },
         consumer,
+        ws_clients: NO_WS_CLIENTS,
       },
     });
   });
 
   it("REDIS_URL が空なら接続の状態を見ない", () => {
     expect(
-      evaluateHealth({ redisEnabled: false, subReady: false, pubReady: false, consumerRunning: false }),
-    ).toEqual({ httpStatus: 200, body: { status: "disabled" } });
+      evaluateHealth({
+        redisEnabled: false,
+        subReady: false,
+        pubReady: false,
+        consumerRunning: false,
+        wsClients: NO_WS_CLIENTS,
+      }),
+    ).toEqual({ httpStatus: 200, body: { status: "disabled", ws_clients: NO_WS_CLIENTS } });
+  });
+});
+
+describe("GET /health の ws_clients", () => {
+  it("127.0.0.1 から /ws へ繋ぐと loopback に数え、切断すると減る", async () => {
+    const { freshBaseUrl, freshWsUrl } = await startFreshServer("");
+    const ws = new WSClient(freshWsUrl);
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", reject);
+    });
+    expect(await fetchWsClients(freshBaseUrl)).toEqual({ total: 1, loopback: 1, lan: 0 });
+
+    ws.close();
+    await new Promise<void>((resolve) => ws.once("close", () => resolve()));
+    expect(await fetchWsClients(freshBaseUrl)).toEqual(NO_WS_CLIENTS);
+  });
+
+  it.each([
+    ["127.0.0.1", "loopback"],
+    ["::1", "loopback"],
+    ["::ffff:127.0.0.1", "loopback"],
+    ["192.0.2.10", "lan"],
+    ["::ffff:192.0.2.10", "lan"],
+    ["2001:db8::10", "lan"],
+  ])("接続元 %s → %s", async (remoteAddress, origin) => {
+    const { mod, freshBaseUrl } = await startFreshServer("");
+    connectFakeClient(mod, remoteAddress);
+    expect(await fetchWsClients(freshBaseUrl)).toEqual({
+      total: 1,
+      loopback: origin === "loopback" ? 1 : 0,
+      lan: origin === "lan" ? 1 : 0,
+    });
+  });
+
+  it("loopback と LAN を別々に数え、合計を total に出す", async () => {
+    const { mod, freshBaseUrl } = await startFreshServer("");
+    connectFakeClient(mod, "127.0.0.1");
+    connectFakeClient(mod, "192.0.2.10");
+    connectFakeClient(mod, "192.0.2.11");
+    expect(await fetchWsClients(freshBaseUrl)).toEqual({ total: 3, loopback: 1, lan: 2 });
+  });
+
+  it("OPEN でないクライアントは数えない", async () => {
+    const { mod, freshBaseUrl } = await startFreshServer("");
+    const closing = connectFakeClient(mod, "192.0.2.10");
+    expect(await fetchWsClients(freshBaseUrl)).toEqual({ total: 1, loopback: 0, lan: 1 });
+
+    closing.readyState = WSClient.CLOSING;
+    expect(await fetchWsClients(freshBaseUrl)).toEqual(NO_WS_CLIENTS);
+
+    connectFakeClient(mod, "192.0.2.11", WSClient.CLOSED);
+    expect(await fetchWsClients(freshBaseUrl)).toEqual(NO_WS_CLIENTS);
+  });
+
+  it.each(["close", "error"])("%s で一覧から外れる", async (eventName) => {
+    const { mod, freshBaseUrl } = await startFreshServer("");
+    const client = connectFakeClient(mod, "192.0.2.10");
+    client.emit(eventName);
+    // readyState は OPEN のままなので、0 件なら一覧から外れたと分かる。
+    expect(await fetchWsClients(freshBaseUrl)).toEqual(NO_WS_CLIENTS);
+  });
+
+  it("Redis 未接続の 503 でも接続数を返す", async () => {
+    const { mod, freshBaseUrl } = await startFreshServer(UNREACHABLE_REDIS_URL);
+    connectFakeClient(mod, "192.0.2.10");
+    const res = await fetch(`${freshBaseUrl}/health`);
+    expect(res.status).toBe(503);
+    const body = (await res.json()) as { ws_clients: unknown };
+    expect(body.ws_clients).toEqual({ total: 1, loopback: 0, lan: 1 });
+  });
+
+  it("接続元のアドレスは本文に出さない (= /health は認証なしで LAN に出るため)", async () => {
+    const { mod, freshBaseUrl } = await startFreshServer("");
+    connectFakeClient(mod, "192.0.2.10");
+    const res = await fetch(`${freshBaseUrl}/health`);
+    expect(await res.text()).not.toContain("192.0.2.10");
   });
 });
