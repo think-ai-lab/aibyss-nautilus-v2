@@ -146,7 +146,7 @@ afterEach(async () => {
     started.splice(0).map(
       (s) =>
         new Promise<void>((resolve) => {
-          // 待ち受ける前にテストが失敗したときの ERR_SERVER_NOT_RUNNING は、後始末としては捨ててよい。
+          // 待ち受けていない server の ERR_SERVER_NOT_RUNNING は、後始末としては捨ててよい。
           s.close(() => resolve());
         }),
     ),

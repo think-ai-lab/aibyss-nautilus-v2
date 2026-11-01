@@ -270,8 +270,8 @@ async function startConsumeLoop(
 
 // ── /health ──────────────────────────────────────────────────────
 
-// WHY: /health から接続の生死を読むため、main() のローカルではなくモジュール変数に置く。
-//      REDIS_URL が空のときと、main() を呼ばないテストの中では null のまま。
+// WHY: /health から接続の生死を読むため、startRedis() のローカルではなくモジュール変数に置く。
+//      REDIS_URL が空のときと、startRedis() を呼ばないテストの中では null のまま。
 let subClient: RedisClient | null = null;
 let pubClient: RedisClient | null = null;
 
