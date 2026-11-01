@@ -424,6 +424,7 @@ describe("redactRedisUrl", () => {
     ["redis://MARKER:MARKER@redis.example:6380", "redis://redis.example:6380"],
     ["rediss://:MARKER%40@redis.example:6380", "rediss://redis.example:6380"],
     ["redis://:MARKER@[::1]:6379", "redis://[::1]:6379"],
+    ["redis:///2", "redis://"],
     // URL の書き方を間違えると、パスワードの一部がパスやクエリへ入ることがある。
     ["redis://127.0.0.1:6379/MARKER?MARKER#MARKER", "redis://127.0.0.1:6379"],
   ])("%s → %s", (raw, expected) => {

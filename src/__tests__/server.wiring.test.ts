@@ -271,6 +271,17 @@ describe("/health の配線 (redis だけ偽物)", () => {
     expect(fake.state.clients.map((c) => c.url)).toEqual([url, url]);
   });
 
+  // 実物の createClient はホストのない URL も受け付けるので、起動の検査で止めない。
+  it.each([["redis:///2"], ["redis://"]])("ホストを省いた %s でも接続を始める", async (url) => {
+    const mod = await importServer(url);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    await mod.startRedis();
+
+    expect(fake.state.clients.map((c) => c.url)).toEqual([url, url]);
+    expect(log.mock.calls.flat().join(" ")).toContain("Redis 接続完了: redis://");
+  });
+
   // リスナがないと EventEmitter が例外を投げ、Redis の一時的な切断でプロセスごと落ちる。
   it.each([
     ["sub", 0],

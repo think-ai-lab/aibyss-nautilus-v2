@@ -458,7 +458,7 @@ export function resolveHudHost(raw: string | undefined): string {
 }
 
 // 読めない REDIS_URL の代わりに画面へ出す文字列。
-const UNREADABLE_REDIS_URL = "(URL として読めない値)";
+const UNREADABLE_REDIS_URL = "(Redis の URL として読めない値)";
 
 /**
  * Redis の接続先を、画面へ出せる形にする。スキームとホストとポートだけを残す。
@@ -467,12 +467,14 @@ const UNREADABLE_REDIS_URL = "(URL として読めない値)";
  *      URL の書き方を間違えるとパスワードの一部がパスやクエリへ入ることがあるため。
  *
  * @param raw REDIS_URL の値
- * @returns `redis://host:port` の形。URL として読めなければ、値を含まない固定の文字列
+ * @returns `redis://host:port` の形。Redis の URL として読めなければ、値を含まない固定の文字列
  */
 export function redactRedisUrl(raw: string): string {
   try {
     const { protocol, host } = new URL(raw);
-    if (host) return `${protocol}//${host}`;
+    // createClient が受け付けるスキームだけを出す。パスワードを `<値>:...` と書き間違えたときに、
+    // その値をスキームとして画面へ出さないため。ホストの省略は createClient が受け付けるので通す。
+    if (protocol === "redis:" || protocol === "rediss:") return `${protocol}//${host}`;
   } catch {
     // 読めない値はそのまま出さず、下の固定の文字列へ落ちる。
   }
@@ -487,13 +489,13 @@ export function redactRedisUrl(raw: string): string {
  *
  * Consumer ループが例外で止まると、プロセスごと終了する (exit 1)。
  *
- * @throws REDIS_URL を URL として読めないとき
+ * @throws REDIS_URL を Redis の URL として読めないとき
  */
 export async function startRedis(): Promise<void> {
   // WHY: 読めない URL を createClient へ渡すと、Node の TypeError の input に値がそのまま入り、
   //      main() の「起動失敗」のログにパスワードごと出る。
   if (redactRedisUrl(REDIS_URL) === UNREADABLE_REDIS_URL) {
-    throw new Error("REDIS_URL を URL として読めません");
+    throw new Error("REDIS_URL を Redis の URL として読めません");
   }
 
   // WHY: 接続の完了を待つ前にモジュール変数へ入れる。Redis が落ちていると connect() は再試行を

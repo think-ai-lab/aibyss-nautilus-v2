@@ -9,7 +9,7 @@ A.I.byss Suite の **観測器（HUD）**。HUD サーバ + OBS オーバーレ�
 
 関連リポジトリ: [L2 = aibyss-lab-lounge](https://github.com/think-ai-lab/aibyss-lab-lounge)（会話ランタイム / 発行元）・[C2 = aibyss-coral-chronicle](https://github.com/think-ai-lab/aibyss-coral-chronicle)（歴史書 / RAG）・[aibyss-workspace](https://github.com/think-ai-lab/aibyss-workspace)（港 / 共通スキーマ）。
 
-> **テスト**: 179 passed (= bus + events + events.bubble + status + bubble + server.routes + server.ws + server.wiring)
+> **テスト**: 182 passed (= bus + events + events.bubble + status + bubble + server.routes + server.ws + server.wiring)
 > **実装状況** (2026-05-25):
 > - Phase 0.5-B-α — `/status` キャラクター状態 dashboard (= mimi/chisame/sakura/octamaid/ruka の READY/THINKING/TOOL_CALLING/RAISEHAND/TALKING を card 表示)
 > - Phase 0.5-E — bubble 3 系統分離 (raisehand / speech_status / speech_content category)
