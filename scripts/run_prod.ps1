@@ -6,7 +6,7 @@
 #
 # 【env 読み込み】
 #   .env (本番設定: REDIS_STREAM_KEY=aibyss:events 等)
-#   → プロセス環境変数 > .env の優先度
+#   → .env > プロセス環境変数 の優先度 (シェルに残った値はファイルで上書きされる)
 #
 # 前提:
 #   - Redis が起動中 (aibyss-workspace で docker compose up -d redis)
