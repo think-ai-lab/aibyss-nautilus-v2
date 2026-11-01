@@ -432,12 +432,14 @@ describe("redactRedisUrl", () => {
   });
 
   // パスワードに / や # をそのまま書くと URL として読めず、値を丸ごと出すと秘匿値が画面へ残る。
+  // URL はスキームを小文字へ直して返すので、小文字へ揃えて比べる。そのまま比べると、MARKER:abc の
+  // パスワードが marker:// の形で画面へ出ても見つけられない。
   it.each([["redis://:MARK/ER@127.0.0.1:6379"], ["redis://:MARK#ER@127.0.0.1:6379"], ["MARKER"], ["MARKER:abc"], [""]])(
     "読めない %j は値を出さない",
     (raw) => {
-      const shown = redactRedisUrl(raw);
-      expect(shown).not.toContain("MARK");
-      expect(shown).not.toContain("ER");
+      const shown = redactRedisUrl(raw).toLowerCase();
+      expect(shown).not.toContain("mark");
+      expect(shown).not.toContain("er");
       expect(shown.length).toBeGreaterThan(0);
     },
   );
