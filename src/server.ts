@@ -4,7 +4,8 @@
  * - GET /        → public/index.html
  * - GET /ws      → WebSocket (= Phase 0.5-L、per-origin 接続上限 6 突破用、
  *                  bubble.html + status.html の両方が接続)
- * - GET /health  → Redis の接続と Consumer ループの生死、WebSocket の接続数 (起動の点検が読む)
+ * - GET /health  → 読んでいるストリーム、Redis の接続、Consumer ループの生死と読み取りの鮮度、
+ *                  WebSocket の接続数 (起動の点検が読む)
  * - Redis Streams Consumer: tts.done を購読 → hud.caption を生成・publish
  */
 
@@ -163,6 +164,8 @@ async function startConsumeLoop(
       [{ key: STREAM_KEY, id: ">" }],
       { COUNT: 10, BLOCK: 2000 }
     );
+    // 新着なしの null も「Redis と話せている」証拠なので、中身を見る前に記録する。
+    lastReadAt = performance.now();
 
     if (!results) continue;
 
@@ -240,6 +243,16 @@ let pubClient: RedisClient | null = null;
 // startConsumeLoop は例外でしか抜けないので、開始時に立てて例外で下ろせば実際の生死と一致する。
 let consumerRunning = false;
 
+// 読み取りが止まったとみなすまでの時間。
+// WHY: Redis が接続を保ったまま答えなくなると (docker pause など)、xReadGroup は待ち続け、isReady も
+//      ループの生存も変わらない。字幕が止まっていても ok と答えないよう、最後に返った時刻を見る。
+//      BLOCK は 2 秒なので、健全なら 10 秒も空かない。
+const READ_STALE_AFTER_MS = 10_000;
+
+// 最後に xReadGroup が返った時刻 (Consumer の開始時も含む)。壁時計の修正に左右されないよう
+// performance.now() で持つ。Consumer を始めるまでは null。
+let lastReadAt: number | null = null;
+
 /** /health の判定に使う材料。 */
 export interface HealthInputs {
   /** REDIS_URL が空でないか。空は Consumer を動かさない設定で、異常ではない。 */
@@ -252,6 +265,8 @@ export interface HealthInputs {
   pubReady: boolean;
   /** Consumer ループが動いているか。 */
   consumerRunning: boolean;
+  /** 最後に xReadGroup が返ってからの経過ミリ秒。Consumer を始める前は null。 */
+  readAgeMs: number | null;
   /** 開いている WebSocket クライアントの数。判定には使わず、そのまま本文に載せる。 */
   wsClients: WsClientCounts;
 }
@@ -263,7 +278,7 @@ export type HealthBody =
       status: "degraded";
       stream: string;
       redis: { sub: boolean; pub: boolean };
-      consumer: "running" | "stopped";
+      consumer: "running" | "stale" | "stopped";
       ws_clients: WsClientCounts;
     };
 
@@ -286,7 +301,12 @@ export function evaluateHealth(inputs: HealthInputs): { httpStatus: 200 | 503; b
       body: { status: "disabled", stream: inputs.stream, ws_clients: inputs.wsClients },
     };
   }
-  if (inputs.subReady && inputs.pubReady && inputs.consumerRunning) {
+  const consumer = !inputs.consumerRunning
+    ? "stopped"
+    : inputs.readAgeMs !== null && inputs.readAgeMs <= READ_STALE_AFTER_MS
+      ? "running"
+      : "stale";
+  if (inputs.subReady && inputs.pubReady && consumer === "running") {
     return {
       httpStatus: 200,
       body: { status: "ok", stream: inputs.stream, ws_clients: inputs.wsClients },
@@ -298,7 +318,7 @@ export function evaluateHealth(inputs: HealthInputs): { httpStatus: 200 | 503; b
       status: "degraded",
       stream: inputs.stream,
       redis: { sub: inputs.subReady, pub: inputs.pubReady },
-      consumer: inputs.consumerRunning ? "running" : "stopped",
+      consumer,
       ws_clients: inputs.wsClients,
     },
   };
@@ -354,6 +374,7 @@ export const server = createServer((req, res) => {
       subReady: subClient?.isReady ?? false,
       pubReady: pubClient?.isReady ?? false,
       consumerRunning,
+      readAgeMs: lastReadAt === null ? null : performance.now() - lastReadAt,
       wsClients: countWsClients(),
     });
     res.writeHead(httpStatus, {
@@ -425,6 +446,7 @@ async function main(): Promise<void> {
   console.log("[v2] Redis 接続完了:", REDIS_URL);
 
   consumerRunning = true;
+  lastReadAt = performance.now();
   startConsumeLoop(subClient, pubClient).catch((err) => {
     consumerRunning = false;
     console.error("[v2] Consumer ループ異常終了:", err);

@@ -253,6 +253,7 @@ describe("GET /health", () => {
         subReady: true,
         pubReady: true,
         consumerRunning: true,
+        readAgeMs: 0,
         wsClients: NO_WS_CLIENTS,
       }),
     ).toEqual({
@@ -263,9 +264,13 @@ describe("GET /health", () => {
 
   // どれか 1 つでも欠けたら字幕は届かないので、1 つずつ落として 503 になることを確かめる。
   it.each([
-    ["sub が未接続", { subReady: false, pubReady: true, consumerRunning: true }, "running"],
-    ["pub が未接続", { subReady: true, pubReady: false, consumerRunning: true }, "running"],
-    ["Consumer が停止", { subReady: true, pubReady: true, consumerRunning: false }, "stopped"],
+    ["sub が未接続", { subReady: false, pubReady: true, consumerRunning: true, readAgeMs: 0 }, "running"],
+    ["pub が未接続", { subReady: true, pubReady: false, consumerRunning: true, readAgeMs: 0 }, "running"],
+    ["Consumer が停止", { subReady: true, pubReady: true, consumerRunning: false, readAgeMs: 0 }, "stopped"],
+    // 接続を保ったまま Redis が答えなくなると、isReady もループの生存も変わらない。
+    ["読み取りが 10 秒を超えて返らない", { subReady: true, pubReady: true, consumerRunning: true, readAgeMs: 10_001 }, "stale"],
+    ["動いているのに読み取りの記録がない", { subReady: true, pubReady: true, consumerRunning: true, readAgeMs: null }, "stale"],
+    ["止まったループの古い記録", { subReady: true, pubReady: true, consumerRunning: false, readAgeMs: 10_001 }, "stopped"],
   ] as const)("%s → 503 + degraded", (_label, inputs, consumer) => {
     expect(
       evaluateHealth({ redisEnabled: true, stream: TEST_STREAM, wsClients: NO_WS_CLIENTS, ...inputs }),
@@ -281,6 +286,20 @@ describe("GET /health", () => {
     });
   });
 
+  it("読み取りからちょうど 10 秒なら、まだ 200 + ok", () => {
+    expect(
+      evaluateHealth({
+        redisEnabled: true,
+        stream: TEST_STREAM,
+        subReady: true,
+        pubReady: true,
+        consumerRunning: true,
+        readAgeMs: 10_000,
+        wsClients: NO_WS_CLIENTS,
+      }).httpStatus,
+    ).toBe(200);
+  });
+
   it("REDIS_URL が空なら接続の状態を見ない", () => {
     expect(
       evaluateHealth({
@@ -289,6 +308,7 @@ describe("GET /health", () => {
         subReady: false,
         pubReady: false,
         consumerRunning: false,
+        readAgeMs: null,
         wsClients: NO_WS_CLIENTS,
       }),
     ).toEqual({
