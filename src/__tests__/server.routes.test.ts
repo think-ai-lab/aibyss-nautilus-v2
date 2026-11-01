@@ -33,6 +33,9 @@ const UNREACHABLE_REDIS_URL = "redis://127.0.0.1:1";
 
 const NO_WS_CLIENTS = { total: 0, loopback: 0, lan: 0 };
 
+// WHY: 手元や CI の REDIS_STREAM_KEY に結果を左右させないよう、テストの中の読み先を固定する。
+const TEST_STREAM = "aibyss:events-test";
+
 const freshServers: ServerModule["server"][] = [];
 
 /**
@@ -42,12 +45,15 @@ const freshServers: ServerModule["server"][] = [];
  *      テストを流す環境の REDIS_URL に結果を左右させないためでもある。
  *
  * @param redisUrl この module に読ませる REDIS_URL
+ * @param streamKey この module に読ませる REDIS_STREAM_KEY。null は未設定
  * @returns 読み直した module と、待ち受け先の URL
  */
 async function startFreshServer(
   redisUrl: string,
+  streamKey: string | null = TEST_STREAM,
 ): Promise<{ mod: ServerModule; freshBaseUrl: string; freshWsUrl: string }> {
   vi.stubEnv("REDIS_URL", redisUrl);
+  vi.stubEnv("REDIS_STREAM_KEY", streamKey ?? undefined);
   vi.resetModules();
   const mod = await import("../server.js");
   freshServers.push(mod.server);
@@ -209,6 +215,7 @@ describe("GET /health", () => {
     expect(res.headers.get("cache-control")).toBe("no-store");
     expect(await res.json()).toEqual({
       status: "degraded",
+      stream: TEST_STREAM,
       redis: { sub: false, pub: false },
       consumer: "stopped",
       ws_clients: NO_WS_CLIENTS,
@@ -219,19 +226,38 @@ describe("GET /health", () => {
     const { freshBaseUrl } = await startFreshServer("");
     const res = await fetch(`${freshBaseUrl}/health`);
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ status: "disabled", ws_clients: NO_WS_CLIENTS });
+    expect(await res.json()).toEqual({
+      status: "disabled",
+      stream: TEST_STREAM,
+      ws_clients: NO_WS_CLIENTS,
+    });
+  });
+
+  // 別のモードで動いているサービスを見分ける材料なので、読み先を本文からそのまま確かめる。
+  it.each([
+    ["aibyss:events-dev", "aibyss:events-dev"],
+    ["aibyss:events", "aibyss:events"],
+    [null, "aibyss:events"],
+  ])("REDIS_STREAM_KEY が %s → stream は %s", async (streamKey, expected) => {
+    const { freshBaseUrl } = await startFreshServer("", streamKey);
+    const res = await fetch(`${freshBaseUrl}/health`);
+    expect(((await res.json()) as { stream: unknown }).stream).toBe(expected);
   });
 
   it("sub と pub がどちらも ready で Consumer が動いている → 200 + ok", () => {
     expect(
       evaluateHealth({
         redisEnabled: true,
+        stream: TEST_STREAM,
         subReady: true,
         pubReady: true,
         consumerRunning: true,
         wsClients: NO_WS_CLIENTS,
       }),
-    ).toEqual({ httpStatus: 200, body: { status: "ok", ws_clients: NO_WS_CLIENTS } });
+    ).toEqual({
+      httpStatus: 200,
+      body: { status: "ok", stream: TEST_STREAM, ws_clients: NO_WS_CLIENTS },
+    });
   });
 
   // どれか 1 つでも欠けたら字幕は届かないので、1 つずつ落として 503 になることを確かめる。
@@ -240,10 +266,13 @@ describe("GET /health", () => {
     ["pub が未接続", { subReady: true, pubReady: false, consumerRunning: true }, "running"],
     ["Consumer が停止", { subReady: true, pubReady: true, consumerRunning: false }, "stopped"],
   ] as const)("%s → 503 + degraded", (_label, inputs, consumer) => {
-    expect(evaluateHealth({ redisEnabled: true, wsClients: NO_WS_CLIENTS, ...inputs })).toEqual({
+    expect(
+      evaluateHealth({ redisEnabled: true, stream: TEST_STREAM, wsClients: NO_WS_CLIENTS, ...inputs }),
+    ).toEqual({
       httpStatus: 503,
       body: {
         status: "degraded",
+        stream: TEST_STREAM,
         redis: { sub: inputs.subReady, pub: inputs.pubReady },
         consumer,
         ws_clients: NO_WS_CLIENTS,
@@ -255,12 +284,16 @@ describe("GET /health", () => {
     expect(
       evaluateHealth({
         redisEnabled: false,
+        stream: TEST_STREAM,
         subReady: false,
         pubReady: false,
         consumerRunning: false,
         wsClients: NO_WS_CLIENTS,
       }),
-    ).toEqual({ httpStatus: 200, body: { status: "disabled", ws_clients: NO_WS_CLIENTS } });
+    ).toEqual({
+      httpStatus: 200,
+      body: { status: "disabled", stream: TEST_STREAM, ws_clients: NO_WS_CLIENTS },
+    });
   });
 });
 

@@ -244,6 +244,8 @@ let consumerRunning = false;
 export interface HealthInputs {
   /** REDIS_URL が空でないか。空は Consumer を動かさない設定で、異常ではない。 */
   redisEnabled: boolean;
+  /** 読んでいるストリームの名前。判定には使わず、そのまま本文に載せる。 */
+  stream: string;
   /** 購読側の接続がコマンドを受けられる状態か (接続待ちと再接続中は false)。 */
   subReady: boolean;
   /** 発行側の接続がコマンドを受けられる状態か (接続待ちと再接続中は false)。 */
@@ -256,9 +258,10 @@ export interface HealthInputs {
 
 /** /health の JSON 本文。 */
 export type HealthBody =
-  | { status: "disabled" | "ok"; ws_clients: WsClientCounts }
+  | { status: "disabled" | "ok"; stream: string; ws_clients: WsClientCounts }
   | {
       status: "degraded";
+      stream: string;
       redis: { sub: boolean; pub: boolean };
       consumer: "running" | "stopped";
       ws_clients: WsClientCounts;
@@ -268,6 +271,9 @@ export type HealthBody =
  * /health の HTTP ステータスと本文を材料から決める。
  *
  * WHY: 判定を副作用のない関数に分け、実 Redis がなくても全分岐をテストで通せるようにしている。
+ *      本文にストリーム名を入れるのは、dev と prod でポートが同じこの HUD を起動の点検が見分けるため。
+ *      dev の V2 を残したまま prod を起動すると、200 だけでは「起動完了」に見え、本番の字幕が出ない。
+ *      ストリーム名は秘匿値ではない。
  *
  * @param inputs 判定の材料
  * @returns 字幕を届けられる状態 (または Redis を使わない設定) なら 200、それ以外は 503。
@@ -275,15 +281,22 @@ export type HealthBody =
  */
 export function evaluateHealth(inputs: HealthInputs): { httpStatus: 200 | 503; body: HealthBody } {
   if (!inputs.redisEnabled) {
-    return { httpStatus: 200, body: { status: "disabled", ws_clients: inputs.wsClients } };
+    return {
+      httpStatus: 200,
+      body: { status: "disabled", stream: inputs.stream, ws_clients: inputs.wsClients },
+    };
   }
   if (inputs.subReady && inputs.pubReady && inputs.consumerRunning) {
-    return { httpStatus: 200, body: { status: "ok", ws_clients: inputs.wsClients } };
+    return {
+      httpStatus: 200,
+      body: { status: "ok", stream: inputs.stream, ws_clients: inputs.wsClients },
+    };
   }
   return {
     httpStatus: 503,
     body: {
       status: "degraded",
+      stream: inputs.stream,
       redis: { sub: inputs.subReady, pub: inputs.pubReady },
       consumer: inputs.consumerRunning ? "running" : "stopped",
       ws_clients: inputs.wsClients,
@@ -337,6 +350,7 @@ export const server = createServer((req, res) => {
   if (req.url === "/health") {
     const { httpStatus, body } = evaluateHealth({
       redisEnabled: Boolean(REDIS_URL),
+      stream: STREAM_KEY,
       subReady: subClient?.isReady ?? false,
       pubReady: pubClient?.isReady ?? false,
       consumerRunning,
