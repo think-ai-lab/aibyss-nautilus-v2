@@ -11,7 +11,7 @@
  * - 不正 URL (= 除外キャラ raisehand / 未知 usage / missing character 等) → 404
  * - /health の状態ごとの応答 (= Redis 未接続、REDIS_URL が空、判定の全分岐)
  * - /health の ws_clients の数え方 (= loopback と LAN の別、OPEN だけを数える)
- * - / の HTML (= 本文を HTML として解釈しない)
+ * - / の HTML (= /ws で受信し、本文を HTML として解釈せずに字幕へ出す)
  *
  * 実 Redis 接続はテストしない (= unit テスト範囲外、E2E 実走で確認)。
  */
@@ -19,6 +19,7 @@
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import type { AddressInfo } from "node:net";
+import { runInNewContext } from "node:vm";
 import { WebSocket as WSClient } from "ws";
 import { server, evaluateHealth } from "../server.js";
 
@@ -340,10 +341,131 @@ describe("GET /health の ws_clients", () => {
   });
 });
 
+/** / のインライン script が触る範囲だけを持つ、偽の DOM 要素。 */
+class FakeElement {
+  className = "";
+  textContent = "";
+  children: Array<FakeElement | string> = [];
+  classList = { add: () => {}, remove: () => {} };
+
+  append(...nodes: Array<FakeElement | string>): void {
+    this.children.push(...nodes);
+  }
+
+  prepend(node: FakeElement): void {
+    this.children.unshift(node);
+  }
+}
+
+/** テストから受信と切断を起こせる、偽の WebSocket。 */
+class FakeWebSocket {
+  onopen = (): void => {};
+  onmessage = (_e: { data: string }): void => {};
+  onclose = (): void => {};
+  onerror = (_e: unknown): void => {};
+
+  constructor(readonly url: string) {}
+}
+
+/**
+ * / のインライン script を実ブラウザなしで動かす。
+ *
+ * WHY: このページは受信経路が消えても HTTP では 200 を返し続けるので、文字列の確認だけでは
+ *      受信から字幕の表示までが繋がっていることを確かめられない。依存を増やさないよう、DOM は
+ *      script が触る範囲だけを偽物で用意する。ページは別の PC から開かれた想定にしておく。
+ *
+ * @param html / の HTML
+ * @returns 要素の取得関数、作られた WebSocket の一覧、予約されたタイマーの一覧
+ */
+function runIndexScript(html: string) {
+  const script = /<script>([\s\S]*?)<\/script>/.exec(html)?.[1];
+  if (!script) throw new Error("/ の HTML にインライン script が見つからない");
+
+  const elements = new Map<string, FakeElement>();
+  const element = (id: string): FakeElement => {
+    const found = elements.get(id) ?? new FakeElement();
+    elements.set(id, found);
+    return found;
+  };
+  const sockets: FakeWebSocket[] = [];
+  const timers: Array<() => void> = [];
+
+  runInNewContext(script, {
+    document: { getElementById: element, createElement: () => new FakeElement() },
+    WebSocket: class extends FakeWebSocket {
+      constructor(url: string) {
+        super(url);
+        sockets.push(this);
+      }
+    },
+    location: { protocol: "http:", host: "192.0.2.10:3200" },
+    setTimeout: (fn: () => void) => timers.push(fn),
+    clearTimeout: () => {},
+    console,
+  });
+  return { element, sockets, timers };
+}
+
 describe("GET / (字幕 HUD)", () => {
-  it("本文を innerHTML へ入れない (= 字幕が HTML として解釈されない)", async () => {
+  /** / の HTML を実際の route から取得する。 */
+  async function fetchIndexHtml(): Promise<string> {
     const res = await fetch(`${baseUrl}/`);
     expect(res.status).toBe(200);
-    expect(await res.text()).not.toContain("innerHTML");
+    return res.text();
+  }
+
+  it("EventSource を使わず /ws を使う", async () => {
+    const html = await fetchIndexHtml();
+    expect(html).not.toContain("EventSource");
+    expect(html).not.toContain("/sse");
+    expect(html).toContain("/ws");
+  });
+
+  it("本文を innerHTML へ入れない (= 字幕が HTML として解釈されない)", async () => {
+    expect(await fetchIndexHtml()).not.toContain("innerHTML");
+  });
+
+  it("開いたページと同じ host の /ws へ繋ぐ", async () => {
+    const { sockets } = runIndexScript(await fetchIndexHtml());
+    expect(sockets.map((s) => s.url)).toEqual(["ws://192.0.2.10:3200/ws"]);
+  });
+
+  it("hud.caption を受けると字幕とログに本文を文字列のまま出す", async () => {
+    const { element, sockets } = runIndexScript(await fetchIndexHtml());
+    const text = "<img src=x onerror=alert(1)>";
+
+    sockets[0].onmessage({
+      data: JSON.stringify({ type: "hud.caption", payload: { text, display_ms: 1000 } }),
+    });
+
+    expect(element("caption-area").textContent).toBe(text);
+    const [entry] = element("log-entries").children as FakeElement[];
+    const [typeEl, , textEl] = entry.children as FakeElement[];
+    expect(typeEl.textContent).toBe("hud.caption");
+    expect(textEl.textContent).toBe(text);
+  });
+
+  it("接続と切断を表示し、切断後に繋ぎ直す", async () => {
+    const { element, sockets, timers } = runIndexScript(await fetchIndexHtml());
+
+    sockets[0].onopen();
+    expect(element("status").className).toBe("connected");
+
+    sockets[0].onclose();
+    expect(element("status").className).toBe("disconnected");
+    expect(sockets.length).toBe(1);
+
+    timers[0]();
+    expect(sockets.length).toBe(2);
+  });
+
+  it("error では繋ぎ直さない (= 続く close に任せて接続を二重にしない)", async () => {
+    const { sockets, timers } = runIndexScript(await fetchIndexHtml());
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    sockets[0].onerror(new Error("connection refused"));
+
+    expect(timers).toEqual([]);
+    warn.mockRestore();
   });
 });

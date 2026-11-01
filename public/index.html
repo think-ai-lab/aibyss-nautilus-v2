@@ -116,15 +116,18 @@
       }
     }
 
+    // WHY: 配信は /ws だけで行うので、bubble.html / status.html と同じ経路に揃える。
+    //      宛先は開いたページの host から作るので、別の PC から開いても同じ HTML で繋がる。
     function connect() {
-      const es = new EventSource("/sse");
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const ws = new WebSocket(`${proto}//${location.host}/ws`);
 
-      es.onopen = () => {
+      ws.onopen = () => {
         statusEl.textContent = "● 接続済み";
         statusEl.className = "connected";
       };
 
-      es.onmessage = (e) => {
+      ws.onmessage = (e) => {
         try {
           const event = JSON.parse(e.data);
           if (event.type === "hud.caption") {
@@ -139,11 +142,16 @@
         }
       };
 
-      es.onerror = () => {
+      // 再接続は onclose だけに置く。error の後には必ず close が来るので、
+      // onerror でも予約すると接続が二重になる。
+      ws.onclose = () => {
         statusEl.textContent = "● 切断 (再接続中...)";
         statusEl.className = "disconnected";
-        es.close();
         setTimeout(connect, 3000);
+      };
+
+      ws.onerror = (e) => {
+        console.warn("[hud] ws error:", e);
       };
     }
 
