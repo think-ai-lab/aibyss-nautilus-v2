@@ -13,6 +13,7 @@
  * - /health の ws_clients の数え方 (= loopback と LAN の別、OPEN だけを数える)
  * - / の HTML (= /ws で受信し、本文を HTML として解釈せずに字幕へ出す)
  * - V2_HUD_HOST の読み替え (= 空と localhost は 127.0.0.1)
+ * - V2_HUD_PORT の読み替え (= 空は既定の 3200。読めない値は NaN のまま)
  * - REDIS_URL の画面への出し方 (= 認証の部分を出さない。読めない URL は値を出さない)
  *
  * 実 Redis 接続はテストしない (= unit テスト範囲外、E2E 実走で確認)。
@@ -24,7 +25,7 @@ import type { AddressInfo } from "node:net";
 import { inspect } from "node:util";
 import { runInNewContext } from "node:vm";
 import { WebSocket as WSClient } from "ws";
-import { server, evaluateHealth, redactRedisUrl, resolveHudHost } from "../server.js";
+import { server, evaluateHealth, redactRedisUrl, resolveHudHost, resolveHudPort } from "../server.js";
 
 let baseUrl = "";
 
@@ -414,6 +415,25 @@ describe("resolveHudHost", () => {
     ["192.0.2.10", "192.0.2.10"],
   ])("明示のアドレス %j → %j", (raw, expected) => {
     expect(resolveHudHost(raw)).toBe(expected);
+  });
+});
+
+describe("resolveHudPort", () => {
+  // 空を parseInt へそのまま渡すと NaN になり、起動の点検は通るのに listen だけが落ちる。
+  it.each([[undefined], [""], ["  "]])("未指定の %j → 3200", (raw) => {
+    expect(resolveHudPort(raw)).toBe(3200);
+  });
+
+  it.each([
+    ["13200", 13200],
+    [" 13200 ", 13200],
+  ])("明示のポート %j → %j", (raw, expected) => {
+    expect(resolveHudPort(raw)).toBe(expected);
+  });
+
+  // 書き損じを既定のポートへ戻すと、設定とは別のポートで黙って動く。listen の失敗で止まるよう NaN のまま返す。
+  it("読めない値は既定へ戻さず NaN のまま", () => {
+    expect(resolveHudPort("oops")).toBeNaN();
   });
 });
 

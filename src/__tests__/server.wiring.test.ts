@@ -11,6 +11,7 @@
  * - xReadGroup の鮮度 (= 10 秒を超えると stale、null の戻りでも回復する)
  * - Consumer ループの異常終了は exit 1
  * - main() の配線 (= 待ち受けアドレス、生存確認のタイマー、Redis の開始)
+ * - V2_HUD_PORT の配線 (= 定数 PORT が resolveHudPort の結果になる)
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -354,5 +355,23 @@ describe("main() の配線", () => {
     const { port } = mod.server.address() as AddressInfo;
     expect(fake.state.clients).toHaveLength(0);
     expect(await fetchHealth(port)).toMatchObject({ status: 200, body: { status: "disabled" } });
+  });
+});
+
+describe("V2_HUD_PORT の配線", () => {
+  // WHY: 空のポートで main() を走らせると実の 3200 へ bind する。VITEST の guard を立てたまま読み込み、
+  //      待ち受けずに定数だけを見る。resolveHudPort の表のテストだけでは、PORT がこの関数を通らなくなっても赤くならない。
+  it.each([
+    ["", 3200],
+    ["  ", 3200],
+    ["13200", 13200],
+  ])("V2_HUD_PORT=%j で読み込むと PORT は %j", async (raw, expected) => {
+    vi.stubEnv("VITEST", "true");
+    vi.stubEnv("V2_HUD_PORT", raw);
+
+    const mod = await importServer("");
+
+    expect(mod.server.listening).toBe(false);
+    expect(mod.PORT).toBe(expected);
   });
 });

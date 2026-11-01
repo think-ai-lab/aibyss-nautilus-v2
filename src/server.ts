@@ -26,7 +26,8 @@ import { ensureConsumerGroup, publishEvent, type RedisClient } from "./bus.js";
 //      約 2 秒失う。loopback の IPv4 を直接指す。
 const REDIS_URL = process.env.REDIS_URL ?? "redis://127.0.0.1:6379";
 const STREAM_KEY = process.env.REDIS_STREAM_KEY ?? "aibyss:events";
-const PORT = parseInt(process.env.V2_HUD_PORT ?? "3200", 10);
+// テストが main() を走らせずに配線を確かめられるよう export している (server.wiring.test.ts)。
+export const PORT = resolveHudPort(process.env.V2_HUD_PORT);
 const CONSUMER_GROUP = "cg-v2";
 const CONSUMER_NAME = `v2-${process.pid}`;
 
@@ -455,6 +456,20 @@ export function resolveHudHost(raw: string | undefined): string {
   const host = raw?.trim();
   if (!host || host.toLowerCase() === "localhost") return "127.0.0.1";
   return host;
+}
+
+/**
+ * V2_HUD_PORT の値から、待ち受けるポートを決める。
+ *
+ * WHY: 空は未指定と同じに扱う。起動の点検は空の値を既定のポートと読むので、そのまま parseInt へ渡して NaN に
+ *      すると、点検は通るのに listen だけが落ち、原因が V2 の窓にしか出ない。
+ *      読めない値は既定へ戻さない。戻すと設定とは別のポートで黙って動くので、NaN のまま listen で止める。
+ *
+ * @param raw V2_HUD_PORT の値 (未設定は undefined)
+ * @returns listen へ渡すポート番号。数として読めない値は NaN
+ */
+export function resolveHudPort(raw: string | undefined): number {
+  return parseInt(raw?.trim() || "3200", 10);
 }
 
 // 読めない REDIS_URL の代わりに画面へ出す文字列。
