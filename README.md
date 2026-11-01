@@ -9,7 +9,7 @@ A.I.byss Suite の **観測器（HUD）**。HUD サーバ + OBS オーバーレ�
 
 関連リポジトリ: [L2 = aibyss-lab-lounge](https://github.com/think-ai-lab/aibyss-lab-lounge)（会話ランタイム / 発行元）・[C2 = aibyss-coral-chronicle](https://github.com/think-ai-lab/aibyss-coral-chronicle)（歴史書 / RAG）・[aibyss-workspace](https://github.com/think-ai-lab/aibyss-workspace)（港 / 共通スキーマ）。
 
-> **テスト**: 129 passed (= bus + events + events.bubble + status + bubble + server.routes + server.ws)
+> **テスト**: 179 passed (= bus + events + events.bubble + status + bubble + server.routes + server.ws + server.wiring)
 > **実装状況** (2026-05-25):
 > - Phase 0.5-B-α — `/status` キャラクター状態 dashboard (= mimi/chisame/sakura/octamaid/ruka の READY/THINKING/TOOL_CALLING/RAISEHAND/TALKING を card 表示)
 > - Phase 0.5-E — bubble 3 系統分離 (raisehand / speech_status / speech_content category)
@@ -75,7 +75,7 @@ uv run python -m lab_lounge.emitter "テスト字幕"
 ### サーバの状態を確かめる（`/health`）
 
 `GET /health` は、字幕を届けられる状態かどうかを HTTP ステータスと JSON で返す。
-ポートが開いているだけでは分からないこと（Redis へ繋がっているか、Consumer が動いているか）を見るためのもので、起動の点検もこれを読む。
+ポートが開いているだけでは分からないこと（Redis へ繋がっているか、Consumer が読み続けているか、どのストリームを読んでいるか）を見るためのもので、起動の点検もこれを読む。
 
 ```bash
 # Windows PowerShell 5.1 では curl が別のコマンドを指すので curl.exe と書く
@@ -85,19 +85,22 @@ curl -s -w "\n%{http_code}\n" http://127.0.0.1:3200/health
 期待する出力（別の PC の OBS から 8 sources が繋がっている場合）:
 
 ```
-{"status":"ok","ws_clients":{"total":8,"loopback":0,"lan":8}}
+{"status":"ok","stream":"aibyss:events","ws_clients":{"total":8,"loopback":0,"lan":8}}
 200
 ```
 
 | 状態 | HTTP | 本文 |
 |------|------|------|
-| `REDIS_URL` が空（Consumer を動かさない設定） | 200 | `{"status":"disabled","ws_clients":{...}}` |
-| Redis の sub と pub がどちらも ready で、Consumer ループが動いている | 200 | `{"status":"ok","ws_clients":{...}}` |
-| それ以外（起動時に Redis へ繋がらず再試行している間など） | 503 | `{"status":"degraded","redis":{"sub":false,"pub":false},"consumer":"stopped","ws_clients":{...}}` |
+| `REDIS_URL` が空（Consumer を動かさない設定） | 200 | `{"status":"disabled","stream":"aibyss:events","ws_clients":{...}}` |
+| Redis の sub と pub がどちらも ready で、Consumer ループが動いていて、最後の読み取りから 10 秒以内 | 200 | `{"status":"ok","stream":"aibyss:events","ws_clients":{...}}` |
+| それ以外（起動時に Redis へ繋がらず再試行している間、Redis が接続を保ったまま答えない間など） | 503 | `{"status":"degraded","stream":"aibyss:events","redis":{"sub":false,"pub":false},"consumer":"stopped","ws_clients":{...}}` |
 
+- `stream`: 読んでいるストリームの名前（`REDIS_STREAM_KEY`。秘匿値ではない）。V2 は dev と prod で同じポートを使うので、`status` が `ok` でも別のモードの V2 が動いていることがある。起動の点検はこの名前を期待と比べる
 - `redis.sub` / `redis.pub`: 購読用と発行用の接続が、それぞれコマンドを受けられる状態か
-- `consumer`: Consumer ループが動いていれば `running`、まだ始まっていなければ `stopped`
+- `consumer`: Consumer ループが動いていれば `running`、動いているのに読み取り（`XREADGROUP`）が 10 秒を超えて返らなければ `stale`、まだ始まっていなければ `stopped`。読み取りは新着がなくても 2 秒ごとに返るので、`stale` は Redis が接続を保ったまま答えていない（`docker pause` など）ことを表す。字幕は止まっていて、Redis が答えを再開すれば `running` に戻る
 - `ws_clients`: 開いている WebSocket の数。`loopback` はこの機械から（`127.0.0.1` / `::1` / `::ffff:127.0.0.1`）、`lan` はそれ以外から、`total` はその合計。`/health` は認証なしで LAN に出ることがあるので、接続元のアドレス自体は返さない
+
+**生存確認**: V2 は WebSocket の相手へ 15 秒ごとに ping を送り、次の周期までに pong を返さなかった相手を切る。PC のスリープや NIC の切り替えのように切断の通知なしに消えた相手も、30 秒以内に `ws_clients` の数から消える。ブラウザは自動で pong を返すので、OBS 側の設定は要らない。切られたページは 3 秒後に自分で繋ぎ直す。
 
 > **`/health` に繋がらないとき**: 稼働中に Redis が落ちると Consumer ループが例外で止まり、V2 はプロセスごと終了する（exit 1）。この場合は 503 ではなく接続エラーになる。V2 のログの `Consumer ループ異常終了` を確かめて、Redis を戻してから起動し直す。
 
@@ -106,7 +109,7 @@ curl -s -w "\n%{http_code}\n" http://127.0.0.1:3200/health
 `V2_HUD_HOST=0.0.0.0` で HUD を LAN へ出しているのに OBS に何も映らないときは、次の順に確かめる。
 `192.0.2.10` は HUD を動かしている機械のアドレスに読み替える。2 と 3 のコマンドは OBS の PC が macOS の場合の例。
 
-1. **HUD の機械で `ws_clients.lan` を見る。** 0 なら OBS の PC は繋がっていない。
+1. **HUD の機械で `ws_clients.lan` を見る。** 0 なら OBS の PC は繋がっていない。繋がった後に OBS の PC がスリープなどで消えた場合も、30 秒以内に数から消える。
 
    ```bash
    curl -s http://127.0.0.1:3200/health
@@ -177,7 +180,7 @@ uv run python -m lab_lounge.run_once --stream-id $SID
 pnpm test
 ```
 
-Redis 接続不要。全テストはモックベース。
+Redis 接続不要。全テストはモックベース。手元の `.env` は開かない（`vitest.config.ts` で `envDir` と `DOTENV_CONFIG_PATH` を `.env` のない場所へ向けている）。
 
 ## アーキテクチャ
 
@@ -217,7 +220,7 @@ flowchart TD
 | `REDIS_URL` | `redis://127.0.0.1:6379` | Redis 接続 URL。**未設定時はローカル既定値を自動使用**（`.env` 不要）。空文字列にすると Consumer 無効（`/health` は `disabled`） |
 | `REDIS_STREAM_KEY` | `aibyss:events` | Redis Streams キー |
 | `V2_HUD_PORT` | `3200` | HUD サーバのポート |
-| `V2_HUD_HOST` | `127.0.0.1` | HUD サーバのバインドホスト。HUD は認証なしなので既定は同じ機械からだけ見える。OBS を別の PC で動かすときは `0.0.0.0` にし、Firewall で受信元をその PC に絞る（OBS の URL は `http://<この機械の IP>:3200/...`、繋がらないときは[確認の手順](#obs-を別の-pc-で動かすときの確認)） |
+| `V2_HUD_HOST` | `127.0.0.1` | HUD サーバのバインドホスト。HUD は認証なしなので既定は同じ機械からだけ見える。空と `localhost` も `127.0.0.1` として扱う（空のままだと全 NIC で待ち受け、`localhost` のままだと `::1` で待ち受けて起動の点検と食い違うため）。OBS を別の PC で動かすときは `0.0.0.0` にし、Firewall で受信元をその PC に絞る（OBS の URL は `http://<この機械の IP>:3200/...`、繋がらないときは[確認の手順](#obs-を別の-pc-で動かすときの確認)） |
 | `AIBYSS_SCHEMA_PATH` | （自動探索） | `event-envelope-0.1.schema.json` への絶対パス |
 
 ## Step 6 スモークテスト — V2 の役割と成功判定
@@ -231,6 +234,8 @@ flowchart TD
 [v2] HUD サーバ起動: http://127.0.0.1:3200
 [v2] Redis 接続完了: redis://127.0.0.1:6379
 ```
+
+`REDIS_URL` にパスワードがあっても、ログにはスキームとホストとポートだけを出す。
 
 `tts.done` を受信したとき追加で出力するログ（`console.error` ではなく正常フロー）:
 
