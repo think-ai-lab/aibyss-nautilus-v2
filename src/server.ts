@@ -457,19 +457,15 @@ export function resolveHudHost(raw: string | undefined): string {
   return host;
 }
 
-async function main(): Promise<void> {
-  const HOST = resolveHudHost(process.env.V2_HUD_HOST);
-  server.listen(PORT, HOST, () => {
-    console.log(`[v2] HUD サーバ起動: http://${HOST}:${PORT}`);
-  });
-  // unref: このタイマーだけが残ってプロセスの終了を止めないようにする。
-  setInterval(sweepWsClients, WS_HEARTBEAT_MS).unref();
-
-  if (!REDIS_URL) {
-    console.warn("[v2] REDIS_URL が未設定のため Redis Consumer を無効化します");
-    return;
-  }
-
+/**
+ * Redis へ接続し、Consumer ループを始める。
+ *
+ * WHY: main() から分けて export しているのは、redis だけを偽物にしたテストで接続から /health までの
+ *      配線を通すため (server.wiring.test.ts)。判定の関数だけのテストでは、ここを壊しても赤くならない。
+ *
+ * Consumer ループが例外で止まると、プロセスごと終了する (exit 1)。
+ */
+export async function startRedis(): Promise<void> {
   // WHY: 接続の完了を待つ前にモジュール変数へ入れる。Redis が落ちていると connect() は再試行を
   //      続けて戻らないので、その間も /health が「未接続」を答えられるようにする。
   subClient = createClient({ url: REDIS_URL });
@@ -489,6 +485,22 @@ async function main(): Promise<void> {
     console.error("[v2] Consumer ループ異常終了:", err);
     process.exit(1);
   });
+}
+
+async function main(): Promise<void> {
+  const HOST = resolveHudHost(process.env.V2_HUD_HOST);
+  server.listen(PORT, HOST, () => {
+    console.log(`[v2] HUD サーバ起動: http://${HOST}:${PORT}`);
+  });
+  // unref: このタイマーだけが残ってプロセスの終了を止めないようにする。
+  setInterval(sweepWsClients, WS_HEARTBEAT_MS).unref();
+
+  if (!REDIS_URL) {
+    console.warn("[v2] REDIS_URL が未設定のため Redis Consumer を無効化します");
+    return;
+  }
+
+  await startRedis();
 }
 
 // Phase 0.5-H: vitest 実行時は main() を呼ばない (= test から import した際に

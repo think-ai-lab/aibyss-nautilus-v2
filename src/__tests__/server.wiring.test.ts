@@ -1,0 +1,333 @@
+/**
+ * server.wiring.test.ts — Redis の接続から /health までの配線の検証
+ *
+ * redis だけを偽物にして、createClient → startRedis → Consumer ループ → route を通す。
+ * evaluateHealth の表のテストだけでは、main() の配線や route の isReady の読み取りを壊しても
+ * 赤くならないので、ここで見張る。実 Redis と実ポート 3200 には繋がない。
+ *
+ * 検証範囲:
+ * - 接続を待つ間は 503、sub と pub の両方が ready で 200
+ * - sub / pub の isReady が 1 つでも落ちると 503
+ * - xReadGroup の鮮度 (= 10 秒を超えると stale、null の戻りでも回復する)
+ * - Consumer ループの異常終了は exit 1
+ * - main() の配線 (= 待ち受けアドレス、生存確認のタイマー、Redis の開始)
+ */
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
+
+const fake = await vi.hoisted(async () => {
+  const { EventEmitter } = await import("node:events");
+
+  /** xReadGroup の呼び出し 1 回分。テストが戻り値を決める。 */
+  interface PendingRead {
+    resolve: (value: null) => void;
+    reject: (err: Error) => void;
+  }
+
+  const state = {
+    /** connect() はこれが解決するまで待つ。接続待ちを作るためにテストが差し替える。 */
+    connectGate: Promise.resolve() as Promise<unknown>,
+    /** 作られた順の偽クライアント。startRedis は sub → pub の順に作る。 */
+    clients: [] as FakeRedisClient[],
+    /** 返っていない xReadGroup。 */
+    pendingReads: [] as PendingRead[],
+  };
+
+  /**
+   * 偽の Redis クライアント。実物と同じく、リスナのない "error" は例外になり (EventEmitter)、
+   * isOpen は接続を始めると true のまま、isReady だけが接続の状態で動く。
+   */
+  class FakeRedisClient extends EventEmitter {
+    isOpen = false;
+    isReady = false;
+
+    constructor(readonly url: string) {
+      super();
+    }
+
+    async connect(): Promise<void> {
+      this.isOpen = true;
+      await state.connectGate;
+      this.isReady = true;
+    }
+
+    async xGroupCreate(): Promise<string> {
+      return "OK";
+    }
+
+    xReadGroup(): Promise<null> {
+      return new Promise((resolve, reject) => {
+        state.pendingReads.push({ resolve, reject });
+      });
+    }
+  }
+
+  return { state, FakeRedisClient };
+});
+
+vi.mock("redis", () => ({
+  createClient: (options: { url: string }) => {
+    const client = new fake.FakeRedisClient(options.url);
+    fake.state.clients.push(client);
+    return client;
+  },
+}));
+
+type ServerModule = typeof import("../server.js");
+
+const TEST_STREAM = "aibyss:events-test";
+const NO_WS_CLIENTS = { total: 0, loopback: 0, lan: 0 };
+
+// 偽物なので接続はしないが、万一 mock が外れても本物の Redis へ届かないよう閉じたポートを指す。
+const CLOSED_REDIS_URL = "redis://127.0.0.1:1";
+
+const started: ServerModule["server"][] = [];
+
+/**
+ * 環境を指定して server.ts を読み直す。
+ *
+ * WHY: server.ts は環境変数を import 時に定数へ読むので、値ごとに module を作り直す。
+ *
+ * @param redisUrl この module に読ませる REDIS_URL
+ * @returns 読み直した module
+ */
+async function importServer(redisUrl: string): Promise<ServerModule> {
+  vi.stubEnv("REDIS_URL", redisUrl);
+  vi.stubEnv("REDIS_STREAM_KEY", TEST_STREAM);
+  vi.resetModules();
+  fake.state.clients.length = 0;
+  fake.state.pendingReads.length = 0;
+  fake.state.connectGate = Promise.resolve();
+  const mod = await import("../server.js");
+  started.push(mod.server);
+  return mod;
+}
+
+/**
+ * server.ts を読み直して ephemeral port で待ち受ける。
+ *
+ * @returns 読み直した module と、/health の読み取り関数
+ */
+async function startServer(): Promise<{ mod: ServerModule; readHealth: () => Promise<HealthResponse> }> {
+  const mod = await importServer(CLOSED_REDIS_URL);
+  await new Promise<void>((resolve) => {
+    mod.server.listen(0, "127.0.0.1", resolve);
+  });
+  const { port } = mod.server.address() as AddressInfo;
+  return { mod, readHealth: () => fetchHealth(port) };
+}
+
+interface HealthResponse {
+  status: number;
+  body: Record<string, unknown>;
+}
+
+/** /health の HTTP ステータスと本文を読む。 */
+async function fetchHealth(port: number): Promise<HealthResponse> {
+  const res = await fetch(`http://127.0.0.1:${port}/health`);
+  return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+}
+
+/** 接続の待ちを作り、それを解く関数を返す。 */
+function holdConnect(): () => void {
+  let open = (): void => {};
+  fake.state.connectGate = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return open;
+}
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  await Promise.all(
+    started.splice(0).map(
+      (s) =>
+        new Promise<void>((resolve) => {
+          // 待ち受ける前にテストが失敗したときの ERR_SERVER_NOT_RUNNING は、後始末としては捨ててよい。
+          s.close(() => resolve());
+        }),
+    ),
+  );
+});
+
+describe("/health の配線 (redis だけ偽物)", () => {
+  it("接続を待つ間は 503、両方 ready で 200 + ok", async () => {
+    const { mod, readHealth } = await startServer();
+    const openConnect = holdConnect();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+
+    const starting = mod.startRedis();
+    expect(await readHealth()).toEqual({
+      status: 503,
+      body: {
+        status: "degraded",
+        stream: TEST_STREAM,
+        redis: { sub: false, pub: false },
+        consumer: "stopped",
+        ws_clients: NO_WS_CLIENTS,
+      },
+    });
+
+    // connect() が戻る前から route がクライアントの状態を読めている。
+    fake.state.clients[0].isReady = true;
+    expect(await readHealth()).toMatchObject({
+      status: 503,
+      body: { redis: { sub: true, pub: false }, consumer: "stopped" },
+    });
+
+    openConnect();
+    await starting;
+    expect(await readHealth()).toEqual({
+      status: 200,
+      body: { status: "ok", stream: TEST_STREAM, ws_clients: NO_WS_CLIENTS },
+    });
+  });
+
+  // 再接続中は isOpen が true のまま isReady だけが落ちるので、isOpen を見ていると赤くならない。
+  it.each([
+    ["sub", 0, { sub: false, pub: true }],
+    ["pub", 1, { sub: true, pub: false }],
+  ] as const)("%s の isReady が落ちると 503、戻ると 200", async (_name, index, redisFlags) => {
+    const { mod, readHealth } = await startServer();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    await mod.startRedis();
+    expect((await readHealth()).status).toBe(200);
+
+    fake.state.clients[index].isReady = false;
+    expect(await readHealth()).toEqual({
+      status: 503,
+      body: {
+        status: "degraded",
+        stream: TEST_STREAM,
+        redis: redisFlags,
+        consumer: "running",
+        ws_clients: NO_WS_CLIENTS,
+      },
+    });
+
+    fake.state.clients[index].isReady = true;
+    expect((await readHealth()).status).toBe(200);
+  });
+
+  it("xReadGroup が 10 秒を超えて返らなければ 503 + stale、null でも返れば 200 に戻る", async () => {
+    const { mod, readHealth } = await startServer();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const now = vi.spyOn(performance, "now").mockReturnValue(1_000);
+
+    await mod.startRedis();
+    await vi.waitFor(() => expect(fake.state.pendingReads).toHaveLength(1));
+    expect((await readHealth()).status).toBe(200);
+
+    now.mockReturnValue(1_000 + 10_000);
+    expect((await readHealth()).status).toBe(200);
+
+    now.mockReturnValue(1_000 + 10_001);
+    expect(await readHealth()).toEqual({
+      status: 503,
+      body: {
+        status: "degraded",
+        stream: TEST_STREAM,
+        redis: { sub: true, pub: true },
+        consumer: "stale",
+        ws_clients: NO_WS_CLIENTS,
+      },
+    });
+
+    // BLOCK の時間切れ (null) も Redis と話せている証拠なので、回復として扱う。
+    fake.state.pendingReads.shift()?.resolve(null);
+    await vi.waitFor(() => expect(fake.state.pendingReads).toHaveLength(1));
+    expect((await readHealth()).status).toBe(200);
+  });
+
+  it("Consumer ループが例外で止まると 503 + stopped で、exit 1 する", async () => {
+    const { mod, readHealth } = await startServer();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+
+    await mod.startRedis();
+    await vi.waitFor(() => expect(fake.state.pendingReads).toHaveLength(1));
+    fake.state.pendingReads.shift()?.reject(new Error("connection lost"));
+    await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(1));
+
+    expect(errorLog).toHaveBeenCalled();
+    expect(await readHealth()).toMatchObject({ status: 503, body: { consumer: "stopped" } });
+  });
+
+  // リスナがないと EventEmitter が例外を投げ、Redis の一時的な切断でプロセスごと落ちる。
+  it.each([
+    ["sub", 0],
+    ["pub", 1],
+  ] as const)("%s の error イベントでプロセスを落とさない", async (_name, index) => {
+    const { mod } = await startServer();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    await mod.startRedis();
+
+    expect(() => fake.state.clients[index].emit("error", new Error("reconnecting"))).not.toThrow();
+    expect(errorLog).toHaveBeenCalled();
+  });
+});
+
+describe("main() の配線", () => {
+  // main() が始めたタイマーを次のテストへ残さない。
+  const startedTimers: NodeJS.Timeout[] = [];
+
+  afterEach(() => {
+    startedTimers.splice(0).forEach((timer) => clearInterval(timer));
+  });
+
+  /**
+   * main() を走らせて server.ts を読み直す。
+   *
+   * WHY: vitest の中では VITEST の guard で main() が走らないので、それを外して配線を確かめる。
+   *      V2_HUD_PORT=0 と 127.0.0.1 を指定して、実サービスの 3200 にも LAN にも触らない。
+   *
+   * @param redisUrl この module に読ませる REDIS_URL
+   * @param hudHost この module に読ませる V2_HUD_HOST
+   * @returns 読み直した module と、setInterval の呼び出しの記録
+   */
+  async function importWithMain(redisUrl: string, hudHost = "127.0.0.1") {
+    vi.stubEnv("VITEST", "");
+    vi.stubEnv("V2_HUD_PORT", "0");
+    vi.stubEnv("V2_HUD_HOST", hudHost);
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+
+    const mod = await importServer(redisUrl);
+    if (!mod.server.listening) await once(mod.server, "listening");
+
+    startedTimers.push(...setIntervalSpy.mock.results.map((r) => r.value as NodeJS.Timeout));
+    return { mod, setIntervalSpy };
+  }
+
+  it.each([[""], ["localhost"]])("V2_HUD_HOST=%j でも 127.0.0.1 で待ち受ける", async (host) => {
+    const { mod } = await importWithMain("", host);
+    expect((mod.server.address() as AddressInfo).address).toBe("127.0.0.1");
+  });
+
+  it("生存確認のタイマーを 15 秒で始め、プロセスの終了を止めない", async () => {
+    const { mod, setIntervalSpy } = await importWithMain("");
+    expect(setIntervalSpy).toHaveBeenCalledWith(mod.sweepWsClients, 15_000);
+    const index = setIntervalSpy.mock.calls.findIndex(([fn]) => fn === mod.sweepWsClients);
+    expect(startedTimers[index].hasRef()).toBe(false);
+  });
+
+  it("REDIS_URL があれば Redis を始めて /health が 200 になる", async () => {
+    const { mod } = await importWithMain(CLOSED_REDIS_URL);
+    await vi.waitFor(() => expect(fake.state.pendingReads).toHaveLength(1));
+    const { port } = mod.server.address() as AddressInfo;
+    expect((await fetchHealth(port)).status).toBe(200);
+  });
+
+  it("REDIS_URL が空なら Redis へ繋がず、/health は disabled", async () => {
+    const { mod } = await importWithMain("");
+    const { port } = mod.server.address() as AddressInfo;
+    expect(fake.state.clients).toHaveLength(0);
+    expect(await fetchHealth(port)).toMatchObject({ status: 200, body: { status: "disabled" } });
+  });
+});
