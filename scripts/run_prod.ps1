@@ -8,6 +8,10 @@
 #   .env (本番設定: REDIS_STREAM_KEY=aibyss:events 等)
 #   → .env > プロセス環境変数 の優先度 (シェルに残った値はファイルで上書きされる)
 #
+# 【起動前の検査】
+#   REDIS_STREAM_KEY の最終値が dev の 'aibyss:events-dev'、空、空白だけのどれかなら、起動せず exit 1 で止まる。
+#   未設定は V2 の既定の 'aibyss:events' へ向くので通す。
+#
 # 前提:
 #   - Redis が起動中 (aibyss-workspace で docker compose up -d redis)
 #   - .env が存在する (cp .env.example .env)
@@ -101,6 +105,13 @@ if ($env:REDIS_STREAM_KEY -eq "aibyss:events-dev") {
     Write-Warning "REDIS_STREAM_KEY が dev ストリーム 'aibyss:events-dev' を指しています。"
     Write-Warning "prod モードでは 'aibyss:events' が期待値です。.env を編集してください。"
     Write-Error ".env を本番設定に修正してください。"
+    exit 1
+}
+# WHY: 未設定は V2 の既定の aibyss:events へ向くので、prod では正しい。空の値は既定へ戻らず空の名前の
+#      ストリームを読むので、本番の字幕が 1 つも出ない。
+if ($null -ne $env:REDIS_STREAM_KEY -and [string]::IsNullOrWhiteSpace($env:REDIS_STREAM_KEY)) {
+    Write-Warning "REDIS_STREAM_KEY が空です。V2 は空の名前のストリームを読むので、本番の字幕が出ません。"
+    Write-Warning ".env の行を消すか、'aibyss:events' を指定してください。"
     exit 1
 }
 

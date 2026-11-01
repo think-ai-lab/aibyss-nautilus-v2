@@ -13,6 +13,7 @@
  *
  * 検証範囲:
  * - run_dev: REDIS_STREAM_KEY が未設定、空、空白だけ、本番の値なら起動しない
+ * - run_prod: REDIS_STREAM_KEY が空、空白だけ、dev の値なら起動しない。未設定は既定の本番へ向くので起動する
  */
 
 import { afterEach, describe, expect, it } from "vitest";
@@ -247,5 +248,37 @@ describe.skipIf(!CAN_RUN_SCRIPTS)("run_dev.ps1 の REDIS_STREAM_KEY の検査", 
     const scene = makeScene(null, ["REDIS_STREAM_KEY=aibyss:events-dev"]);
     const call = expectStarted(scene, runScript(scene, "run_dev.ps1"));
     expect(call.REDIS_STREAM_KEY).toBe("aibyss:events-dev");
+  });
+});
+
+describe.skipIf(!CAN_RUN_SCRIPTS)("run_prod.ps1 の REDIS_STREAM_KEY の検査", { timeout: 60_000 }, () => {
+  // 空の値は既定へ戻らず空の名前のストリームを読むので、本番の字幕が 1 つも出ない。
+  it.each<StreamCase>([
+    { name: ".env が空の値", env: ["REDIS_STREAM_KEY="], envDev: null },
+    { name: ".env が空白だけの値", env: ['REDIS_STREAM_KEY="   "'], envDev: null },
+    { name: ".env に行がなくシェルに空の値が残っている", env: [], envDev: null, shell: { REDIS_STREAM_KEY: "" } },
+    { name: ".env が dev の値", env: ["REDIS_STREAM_KEY=aibyss:events-dev"], envDev: null },
+  ])("$name → 起動しない", ({ env, envDev, shell }) => {
+    const scene = makeScene(env, envDev);
+    expectStopped(scene, runScript(scene, "run_prod.ps1", shell));
+  });
+
+  // 未設定は V2 の既定の aibyss:events へ向くので、prod では正しい。pnpm の記録が空なら V2 の既定に任せている。
+  it.each<StreamCase>([
+    { name: ".env が本番の値", env: ["REDIS_STREAM_KEY=aibyss:events"], envDev: null, expected: "aibyss:events" },
+    { name: ".env に行がなく未設定", env: [], envDev: null, expected: "" },
+    // run_prod は .env.dev を読まない。
+    { name: ".env.dev の dev の値を読まない", env: ["REDIS_STREAM_KEY=aibyss:events"], envDev: ["REDIS_STREAM_KEY=aibyss:events-dev"], expected: "aibyss:events" },
+  ])("$name → 起動する", ({ env, envDev, shell, expected }) => {
+    const scene = makeScene(env, envDev);
+    const call = expectStarted(scene, runScript(scene, "run_prod.ps1", shell));
+    expect(call.REDIS_STREAM_KEY).toBe(expected);
+    expect(call.V2_HUD_PORT).toBe(DUMMY_PORT);
+    expect(call.REDIS_URL).toBe(CLOSED_REDIS_URL);
+  });
+
+  it(".env がない → 起動しない", () => {
+    const scene = makeScene(null, ["REDIS_STREAM_KEY=aibyss:events"]);
+    expectStopped(scene, runScript(scene, "run_prod.ps1"));
   });
 });
