@@ -9,7 +9,7 @@ A.I.byss Suite の **観測器（HUD）**。HUD サーバ + OBS オーバーレ�
 
 関連リポジトリ: [L2 = aibyss-lab-lounge](https://github.com/think-ai-lab/aibyss-lab-lounge)（会話ランタイム / 発行元）・[C2 = aibyss-coral-chronicle](https://github.com/think-ai-lab/aibyss-coral-chronicle)（歴史書 / RAG）・[aibyss-workspace](https://github.com/think-ai-lab/aibyss-workspace)（港 / 共通スキーマ）。
 
-> **テスト**: 218 passed (= bus + events + events.bubble + status + bubble + server.routes + server.ws + server.wiring + run-scripts)
+> **テスト**: 235 件 (= bus + events + events.bubble + status + bubble + server.routes + server.ws + server.wiring + run-scripts + bus.integration)。bus.integration の 7 件は、テスト専用の Redis（aibyss-workspace の compose の `redis-test`、127.0.0.1:16379）を使い、`REDIS_TEST_URL` がないと skip する（aibyss-workspace の `scripts/check-all.ps1` が起動から片付けまでを行う）
 > **実装状況** (2026-05-25):
 > - Phase 0.5-B-α — `/status` キャラクター状態 dashboard (= mimi/chisame/sakura/octamaid/ruka の READY/THINKING/TOOL_CALLING/RAISEHAND/TALKING を card 表示)
 > - Phase 0.5-E — bubble 3 系統分離 (raisehand / speech_status / speech_content category)
@@ -106,16 +106,18 @@ curl -s -w "\n%{http_code}\n" http://127.0.0.1:3200/health
 |------|------|------|
 | `REDIS_URL` が空（Consumer を動かさない設定） | 200 | `{"status":"disabled","stream":"aibyss:events","ws_clients":{...}}` |
 | Redis の sub と pub がどちらも ready で、Consumer ループが動いていて、最後の読み取りから 10 秒以内 | 200 | `{"status":"ok","stream":"aibyss:events","ws_clients":{...}}` |
-| それ以外（起動時に Redis へ繋がらず再試行している間、Redis が接続を保ったまま答えない間など） | 503 | `{"status":"degraded","stream":"aibyss:events","redis":{"sub":false,"pub":false},"consumer":"stopped","ws_clients":{...}}` |
+| それ以外（起動時に Redis へ繋がらず再試行している間、Redis が落ちてつなぎ直しを待っている間、Redis が接続を保ったまま答えない間など） | 503 | `{"status":"degraded","stream":"aibyss:events","redis":{"sub":false,"pub":false},"consumer":"stopped","ws_clients":{...}}` |
 
 - `stream`: 読んでいるストリームの名前（`REDIS_STREAM_KEY`。秘匿値ではない）。V2 は dev と prod で同じポートを使うので、`status` が `ok` でも別のモードの V2 が動いていることがある。起動の点検はこの名前を期待と比べる
 - `redis.sub` / `redis.pub`: 購読用と発行用の接続が、それぞれコマンドを受けられる状態か
-- `consumer`: Consumer ループが動いていれば `running`、動いているのに読み取り（`XREADGROUP`）が 10 秒を超えて返らなければ `stale`、まだ始まっていなければ `stopped`。読み取りは新着がなくても 2 秒ごとに返るので、`stale` は Redis が接続を保ったまま答えていない（`docker pause` など）ことを表す。字幕は止まっていて、Redis が答えを再開すれば `running` に戻る
+- `consumer`: Consumer ループが動いていれば `running`、動いているのに読み取り（`XREADGROUP`）が 10 秒を超えて成功していなければ `stale`、まだ始まっていないか、想定外の例外で止まっていれば `stopped`。読み取りは新着がなくても 2 秒ごとに返るので、`stale` は Redis が落ちているか、接続を保ったまま答えていない（`docker pause` など）ことを表す。字幕は止まっていて、Redis が戻れば再起動なしで `running` に戻る
 - `ws_clients`: 開いている WebSocket の数。`loopback` はこの機械から（`127.0.0.1` / `::1` / `::ffff:127.0.0.1`）、`lan` はそれ以外から、`total` はその合計。`/health` は認証なしで LAN に出ることがあるので、接続元のアドレス自体は返さない
 
 **生存確認**: V2 は WebSocket の相手へ 15 秒ごとに ping を送り、次の周期までに pong を返さなかった相手を切る。PC のスリープや NIC の切り替えのように切断の通知なしに消えた相手も、30 秒以内に `ws_clients` の数から消える。ブラウザは自動で pong を返すので、OBS 側の設定は要らない。切られたページは 3 秒後に自分で繋ぎ直す。
 
-> **`/health` に繋がらないとき**: 稼働中に Redis が落ちると Consumer ループが例外で止まり、V2 はプロセスごと終了する（exit 1）。この場合は 503 ではなく接続エラーになる。V2 のログの `Consumer ループ異常終了` を確かめて、Redis を戻してから起動し直す。
+**Redis が落ちたとき**: V2 は終了せず、1 秒待ってからつなぎ直し、group の作成からやり直す（group が消えていれば作り直す）。その間の `/health` は 503（`consumer: stale`）で、Redis が戻れば再起動なしで 200 に戻る。publish に失敗した `tts.done` などは ack せずに残し、つなぎ直した後に自分の未 ack（PEL）から読み直して字幕を作り直す（G-5）。`ts` が `V2_STALE_EVENT_SEC`（既定 60 秒）より古い event は ack だけにし、字幕も bubble も流さない（止まっていた間の分を OBS へ一斉に流さないため）。
+
+> **`consumer: stopped` のまま戻らないとき**: Consumer ループが想定外の例外で止まっている。V2 は終了せず `/health` を 503 で返し続けるので、V2 のログの `Consumer ループが想定外の例外で止まりました` を確かめて、V2 を起動し直す。`/health` に繋がらないのは、V2 が起動していないか、ポートが違うとき。
 
 ### OBS を別の PC で動かすときの確認
 
@@ -237,6 +239,7 @@ flowchart TD
 | `V2_HUD_PORT` | `3200` | HUD サーバのポート。空と空白だけは未指定と同じく `3200`。数として読めない値は既定へ戻さず、起動に失敗する |
 | `V2_HUD_HOST` | `127.0.0.1` | HUD サーバのバインドホスト。HUD は認証なしなので既定は同じ機械からだけ見える。空と `localhost` も `127.0.0.1` として扱う（空のままだと全 NIC で待ち受け、`localhost` のままだと `::1` で待ち受けて起動の点検と食い違うため）。OBS を別の PC で動かすときは `0.0.0.0` にし、Firewall で受信元をその PC に絞る（OBS の URL は `http://<この機械の IP>:3200/...`、繋がらないときは[確認の手順](#obs-を別の-pc-で動かすときの確認)） |
 | `AIBYSS_SCHEMA_PATH` | （自動探索） | `event-envelope-0.1.schema.json` への絶対パス |
+| `V2_STALE_EVENT_SEC` | `60` | これより古い event（`ts` で判定）は ack だけにし、字幕も bubble も流さない。空、0 以下、数として読めない値は 60 |
 
 ## Step 6 スモークテスト — V2 の役割と成功判定
 

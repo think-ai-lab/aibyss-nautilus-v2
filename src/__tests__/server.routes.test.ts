@@ -25,7 +25,7 @@ import type { AddressInfo } from "node:net";
 import { inspect } from "node:util";
 import { runInNewContext } from "node:vm";
 import { WebSocket as WSClient } from "ws";
-import { server, evaluateHealth, redactRedisUrl, resolveHudHost, resolveHudPort } from "../server.js";
+import { server, evaluateHealth, redactRedisUrl, resolveHudHost, resolveHudPort, resolveStaleEventSec } from "../server.js";
 
 let baseUrl = "";
 
@@ -434,6 +434,21 @@ describe("resolveHudPort", () => {
   // 書き損じを既定のポートへ戻すと、設定とは別のポートで黙って動く。listen の失敗で止まるよう NaN のまま返す。
   it("読めない値は既定へ戻さず NaN のまま", () => {
     expect(resolveHudPort("oops")).toBeNaN();
+  });
+});
+
+describe("resolveStaleEventSec", () => {
+  // 古い event を ack だけにする境目。空や書き損じで 0 にすると、全部の event を古いとみなして字幕が出なくなる。
+  it.each([[undefined], [""], ["  "], ["0"], ["-5"], ["oops"]])("未指定や使えない値の %j → 60", (raw) => {
+    expect(resolveStaleEventSec(raw)).toBe(60);
+  });
+
+  it.each([
+    ["30", 30],
+    [" 120 ", 120],
+    ["0.5", 0.5],
+  ])("明示の値 %j → %j", (raw, expected) => {
+    expect(resolveStaleEventSec(raw)).toBe(expected);
   });
 });
 

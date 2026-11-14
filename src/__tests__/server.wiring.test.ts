@@ -9,7 +9,7 @@
  * - 接続を待つ間は 503、sub と pub の両方が ready で 200
  * - sub / pub の isReady が 1 つでも落ちると 503
  * - xReadGroup の鮮度 (= 10 秒を超えると stale、null の戻りでも回復する)
- * - Consumer ループの異常終了は exit 1
+ * - Consumer ループは Redis の失敗で exit せず、待ってから読み直す。想定外の例外では止まって 503 + stopped (exit しない)
  * - main() の配線 (= 待ち受けアドレス、生存確認のタイマー、Redis の開始)
  * - V2_HUD_PORT の配線 (= 定数 PORT が resolveHudPort の結果になる)
  */
@@ -56,6 +56,11 @@ const fake = await vi.hoisted(async () => {
 
     async xGroupCreate(): Promise<string> {
       return "OK";
+    }
+
+    /** 引き取る未 ack はない。 */
+    async xAutoClaim(): Promise<{ nextId: string; messages: [] }> {
+      return { nextId: "0-0", messages: [] };
     }
 
     xReadGroup(): Promise<null> {
@@ -243,7 +248,8 @@ describe("/health の配線 (redis だけ偽物)", () => {
     expect((await readHealth()).status).toBe(200);
   });
 
-  it("Consumer ループが例外で止まると 503 + stopped で、exit 1 する", async () => {
+  it("Redis の失敗 (読み取りの reject) では exit せず、待ってから読み直す", async () => {
+    // WHY: プロセスごと落とすと、Redis が戻っても誰も V2 を起こし直さない (P2 の手動確認で実際に落ちていた)。
     const { mod, readHealth } = await startServer();
     vi.spyOn(console, "log").mockImplementation(() => {});
     const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -252,10 +258,29 @@ describe("/health の配線 (redis だけ偽物)", () => {
     await mod.startRedis();
     await vi.waitFor(() => expect(fake.state.pendingReads).toHaveLength(1));
     fake.state.pendingReads.shift()?.reject(new Error("connection lost"));
-    await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(1));
 
+    // 待ち (1 秒) の後に、group の作成からやり直して読み取りを出し直す
+    await vi.waitFor(() => expect(fake.state.pendingReads).toHaveLength(1), { timeout: 3_000 });
+    expect(exit).not.toHaveBeenCalled();
     expect(errorLog).toHaveBeenCalled();
-    expect(await readHealth()).toMatchObject({ status: 503, body: { consumer: "stopped" } });
+    expect(await readHealth()).toMatchObject({ status: 200 });
+  });
+
+  it("想定外の例外では Consumer ループが止まり、503 + stopped になる (exit はしない)", async () => {
+    // WHY: 何でもやり直すと、コードの不具合で毎回落ちていても読み取りの鮮度は保たれ、ok のまま止まって見える。
+    const { mod, readHealth } = await startServer();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+
+    await mod.startRedis();
+    await vi.waitFor(() => expect(fake.state.pendingReads).toHaveLength(1));
+    // XREADGROUP の戻りとして読めない値 (Redis の失敗ではない、想定外の形)
+    fake.state.pendingReads.shift()?.resolve(42 as never);
+
+    await vi.waitFor(async () => expect(await readHealth()).toMatchObject({ status: 503, body: { consumer: "stopped" } }));
+    expect(exit).not.toHaveBeenCalled();
+    expect(errorLog).toHaveBeenCalled();
   });
 
   it("接続完了のログに認証の部分を出さず、接続には元の URL を使う", async () => {
