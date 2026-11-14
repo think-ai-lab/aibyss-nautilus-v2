@@ -21,9 +21,9 @@ import type { AddressInfo } from "node:net";
 const fake = await vi.hoisted(async () => {
   const { EventEmitter } = await import("node:events");
 
-  /** xReadGroup の呼び出し 1 回分。テストが戻り値を決める。 */
+  /** xReadGroup の呼び出し 1 回分。テストが戻り値を決める (null は新着なし、配列は XREADGROUP の戻り)。 */
   interface PendingRead {
-    resolve: (value: null) => void;
+    resolve: (value: unknown) => void;
     reject: (err: Error) => void;
   }
 
@@ -34,6 +34,10 @@ const fake = await vi.hoisted(async () => {
     clients: [] as FakeRedisClient[],
     /** 返っていない xReadGroup。 */
     pendingReads: [] as PendingRead[],
+    /** null 以外なら、xAdd (字幕の publish) はこの例外で失敗する。 */
+    publishError: null as Error | null,
+    /** xAck された ID。 */
+    acks: [] as string[],
   };
 
   /**
@@ -63,10 +67,20 @@ const fake = await vi.hoisted(async () => {
       return { nextId: "0-0", messages: [] };
     }
 
-    xReadGroup(): Promise<null> {
+    xReadGroup(): Promise<unknown> {
       return new Promise((resolve, reject) => {
         state.pendingReads.push({ resolve, reject });
       });
+    }
+
+    async xAdd(): Promise<string> {
+      if (state.publishError) throw state.publishError;
+      return "1-0";
+    }
+
+    async xAck(_stream: string, _group: string, id: string): Promise<number> {
+      state.acks.push(id);
+      return 1;
     }
   }
 
@@ -106,6 +120,8 @@ async function importServer(redisUrl: string): Promise<ServerModule> {
   fake.state.clients.length = 0;
   fake.state.pendingReads.length = 0;
   fake.state.connectGate = Promise.resolve();
+  fake.state.publishError = null;
+  fake.state.acks.length = 0;
   const mod = await import("../server.js");
   started.push(mod.server);
   return mod;
@@ -264,6 +280,51 @@ describe("/health の配線 (redis だけ偽物)", () => {
     expect(exit).not.toHaveBeenCalled();
     expect(errorLog).toHaveBeenCalled();
     expect(await readHealth()).toMatchObject({ status: 200 });
+  });
+
+  it("publish だけが失敗し続けると、PEL を読めていても 10 秒で 503 + stale になり、片付けば 200 に戻る", async () => {
+    // WHY: PEL を読めただけで鮮度を記録すると、XADD だけが拒まれる (Redis のメモリ不足など) とき、字幕を 1 件も
+    //      出せないまま 200 のままになる (査読で見つかった)。片付けた (ack した) ときにだけ記録する。
+    const { mod, readHealth } = await startServer();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const now = vi.spyOn(performance, "now").mockReturnValue(1_000);
+    fake.state.publishError = new Error("OOM command not allowed when used memory > 'maxmemory'.");
+    // ts は今にする (60 秒より古い event は字幕を作らずに ack だけで片付くので、この経路を通らない)
+    const ttsDone = {
+      ver: "0.1",
+      event_id: "11111111-1111-4111-8111-111111111111",
+      ts: new Date().toISOString(),
+      stream_id: "stream-wiring",
+      session_id: "session-wiring",
+      trace_id: "trace-wiring",
+      type: "tts.done",
+      source: "lab-lounge",
+      payload: { text: "字幕のテスト", duration_ms: 1000 },
+    };
+    const pel = [{ name: TEST_STREAM, messages: [{ id: "7-0", message: { event: JSON.stringify(ttsDone) } }] }];
+
+    await mod.startRedis();
+    // 1 周目: PEL の先頭の tts.done から字幕を作り、publish に失敗する
+    await vi.waitFor(() => expect(fake.state.pendingReads).toHaveLength(1));
+    fake.state.pendingReads.shift()?.resolve(pel);
+    // 1 秒待ってやり直す。2 周目は、時計を 10 秒進めてから同じ先頭を返す (PEL は読めている)
+    await vi.waitFor(() => expect(fake.state.pendingReads).toHaveLength(1), { timeout: 3_000 });
+    now.mockReturnValue(1_000 + 10_001);
+    fake.state.pendingReads.shift()?.resolve(pel);
+    await vi.waitFor(() => expect(fake.state.pendingReads).toHaveLength(1), { timeout: 3_000 });
+
+    expect(await readHealth()).toMatchObject({
+      status: 503,
+      body: { redis: { sub: true, pub: true }, consumer: "stale" },
+    });
+    expect(fake.state.acks).toEqual([]);
+
+    // publish が戻れば、片付けた時点で鮮度が戻る
+    fake.state.publishError = null;
+    fake.state.pendingReads.shift()?.resolve(pel);
+    await vi.waitFor(() => expect(fake.state.acks).toEqual(["7-0"]));
+    expect((await readHealth()).status).toBe(200);
   });
 
   it("想定外の例外では Consumer ループが止まり、503 + stopped になる (exit はしない)", async () => {

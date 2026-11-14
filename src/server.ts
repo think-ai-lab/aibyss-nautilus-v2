@@ -279,7 +279,14 @@ async function redisCall<T>(call: () => Promise<T>): Promise<T> {
   }
 }
 
-/** XREADGROUP の 1 件。PEL に残ったままストリームから消されたものは message が null になる。 */
+/**
+ * XREADGROUP の 1 件。
+ *
+ * PEL に残ったままストリームから消された entry について: node-redis v4 は、その返り ([id, nil]) を変換できず、
+ * XREADGROUP の呼び出しごと TypeError で失敗する (Consumer ループは Redis の失敗としてやり直し続け、/health は stale)。
+ * 今は L2 が MAXLEN を付けず、XDEL もしないので起きない。MAXLEN を入れるときに対処する。
+ * message の null は、それを変換できる版のための備え。
+ */
 type StreamEntry = { id: string; message: Record<string, string> | null } | null;
 
 /** XREADGROUP の戻りから、メッセージを順に取り出す (null は新着なし)。 */
@@ -432,6 +439,11 @@ async function claimOrphans(subClient: RedisClient, options: ConsumerOptions): P
  * 自分の PEL を先に読み、空なら新着を読んで処理する (1 周分)。
  *
  * WHY: publish に失敗して ack しなかった分は PEL に残る。つなぎ直した後に新着より先に読み直して、作り直す。
+ *
+ * 読み取りの鮮度 (lastReadAt) は、PEL が空と分かったとき、新着の読み取りが返ったとき、1 件を片付けた (ack した)
+ * ときに記録する。
+ * WHY: PEL に残りがあるときは、読めただけでは記録しない。publish だけが失敗し続ける (Redis のメモリ不足で XADD だけが
+ *      拒まれる、など) と、毎周 PEL の先頭を読めてしまい、字幕を 1 件も出せないまま /health が 200 になるため。
  */
 async function readAndProcess(subClient: RedisClient, pubClient: RedisClient, options: ConsumerOptions): Promise<void> {
   let entries = messagesOf(
@@ -441,8 +453,9 @@ async function readAndProcess(subClient: RedisClient, pubClient: RedisClient, op
       }),
     ),
   );
-  lastReadAt = performance.now();
   if (entries.length === 0) {
+    // 詰まっている 1 件がないと分かったので、進んでいる。
+    lastReadAt = performance.now();
     entries = messagesOf(
       await redisCall(() =>
         subClient.xReadGroup(options.group, options.consumerName, [{ key: options.streamKey, id: ">" }], {
@@ -456,6 +469,8 @@ async function readAndProcess(subClient: RedisClient, pubClient: RedisClient, op
   }
   for (const entry of entries) {
     await processMessage(subClient, pubClient, entry, options);
+    // 片付けた (ack した) ので進んだ。失敗した 1 件では例外で抜けるので、ここへは来ない。
+    lastReadAt = performance.now();
   }
 }
 
