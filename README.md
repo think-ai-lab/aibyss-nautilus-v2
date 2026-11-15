@@ -38,7 +38,7 @@ A.I.byss Suite の **観測器（HUD）**。HUD サーバ + OBS オーバーレ�
 
 **前提**
 
-- Node.js 20+ / pnpm 9+
+- Node.js 24 以上（`.nvmrc` は 26。`package.json` の `engines` と合わせている） / pnpm 10 以上（`packageManager` は 10.31.0）
 - PowerShell 7.5 以上（`pwsh`）。`scripts/run_dev.ps1` と `scripts/run_prod.ps1` で使う。古い版で開くと先頭の `#Requires` で版が違うと伝えて止まる（Windows に最初から入っている Windows PowerShell 5.1 では動かない）
 - Redis（`aibyss-workspace` の `docker compose up -d` で起動）
 - `aibyss-workspace` リポジトリが隣のディレクトリに存在する（スキーマ自動探索用）
