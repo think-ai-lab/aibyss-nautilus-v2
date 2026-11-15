@@ -1,5 +1,5 @@
 /**
- * server.routes.test.ts — Phase 0.5-H: bubble 8 routes の HTTP 検証
+ * server.routes.test.ts — bubble 8 routes と /health の HTTP 検証
  *
  * server.ts の `server` const を ephemeral port (`.listen(0)`) で bind し、
  * fetch で各 URL を叩いて status code + Content-Type + body 先頭を検証する。
@@ -9,15 +9,103 @@
  *   /bubble/status/{mimi,chisame,sakura,octamaid}, /bubble/content) → 200
  * - 旧 /bubble / /bubble.html → 404 (= Phase 0.5-H で物理削除済)
  * - 不正 URL (= 除外キャラ raisehand / 未知 usage / missing character 等) → 404
+ * - /health の状態ごとの応答 (= Redis 未接続、REDIS_URL が空、判定の全分岐)
+ * - /health の ws_clients の数え方 (= loopback と LAN の別、OPEN だけを数える)
+ * - / の HTML (= /ws で受信し、本文を HTML として解釈せずに字幕へ出す)
+ * - V2_HUD_HOST の読み替え (= 空と localhost は 127.0.0.1)
+ * - V2_HUD_PORT の読み替え (= 空は既定の 3200。読めない値は NaN のまま)
+ * - REDIS_URL の画面への出し方 (= 認証の部分を出さない。読めない URL は値を出さない)
  *
- * 実 SSE 接続 / Redis 接続はテストしない (= unit テスト範囲外、E2E 実走で確認)。
+ * 実 Redis 接続はテストしない (= unit テスト範囲外、E2E 実走で確認)。
  */
 
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
+import { EventEmitter } from "node:events";
 import type { AddressInfo } from "node:net";
-import { server } from "../server.js";
+import { inspect } from "node:util";
+import { runInNewContext } from "node:vm";
+import { WebSocket as WSClient } from "ws";
+import { server, evaluateHealth, redactRedisUrl, resolveHudHost, resolveHudPort, resolveStaleEventSec } from "../server.js";
 
 let baseUrl = "";
+
+type ServerModule = typeof import("../server.js");
+
+// 「Redis を使う設定だが繋がっていない」を作るための REDIS_URL。vitest の中では main() が走らず
+// 接続自体をしないが、万一 guard が外れても本物の Redis へ届かないよう閉じたポートを指す。
+const UNREACHABLE_REDIS_URL = "redis://127.0.0.1:1";
+
+const NO_WS_CLIENTS = { total: 0, loopback: 0, lan: 0 };
+
+// WHY: 手元や CI の REDIS_STREAM_KEY に結果を左右させないよう、テストの中の読み先を固定する。
+const TEST_STREAM = "aibyss:events-test";
+
+const freshServers: ServerModule["server"][] = [];
+
+/**
+ * REDIS_URL を指定して server.ts を読み直し、ephemeral port で待ち受ける。
+ *
+ * WHY: server.ts は REDIS_URL を import 時に定数へ読むので、値ごとに module を作り直す。
+ *      テストを流す環境の REDIS_URL に結果を左右させないためでもある。
+ *
+ * @param redisUrl この module に読ませる REDIS_URL
+ * @param streamKey この module に読ませる REDIS_STREAM_KEY。null は未設定
+ * @returns 読み直した module と、待ち受け先の URL
+ */
+async function startFreshServer(
+  redisUrl: string,
+  streamKey: string | null = TEST_STREAM,
+): Promise<{ mod: ServerModule; freshBaseUrl: string; freshWsUrl: string }> {
+  vi.stubEnv("REDIS_URL", redisUrl);
+  vi.stubEnv("REDIS_STREAM_KEY", streamKey ?? undefined);
+  vi.resetModules();
+  const mod = await import("../server.js");
+  freshServers.push(mod.server);
+  await new Promise<void>((resolve) => {
+    mod.server.listen(0, "127.0.0.1", resolve);
+  });
+  const { port } = mod.server.address() as AddressInfo;
+  return {
+    mod,
+    freshBaseUrl: `http://127.0.0.1:${port}`,
+    freshWsUrl: `ws://127.0.0.1:${port}/ws`,
+  };
+}
+
+/**
+ * 指定の接続元から繋いだことにした偽のクライアントを server.ts の接続処理へ渡す。
+ *
+ * WHY: テストからは LAN の別の機械として繋げないので、接続処理が読む remoteAddress を差し替える。
+ *
+ * @param mod 接続先の module
+ * @param remoteAddress 接続元のアドレス
+ * @param readyState クライアントの状態 (既定は OPEN)
+ * @returns 偽のクライアント。readyState の書き換えと close / error の emit で切断を再現できる
+ */
+function connectFakeClient(mod: ServerModule, remoteAddress: string, readyState: number = WSClient.OPEN) {
+  const ws = Object.assign(new EventEmitter(), { readyState });
+  mod.wss.emit("connection", ws, { socket: { remoteAddress } });
+  return ws;
+}
+
+/** /health の本文から ws_clients だけを取り出す。 */
+async function fetchWsClients(url: string): Promise<unknown> {
+  const res = await fetch(`${url}/health`);
+  const body = (await res.json()) as { ws_clients: unknown };
+  return body.ws_clients;
+}
+
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  await Promise.all(
+    freshServers.splice(0).map(
+      (s) =>
+        new Promise<void>((resolve, reject) => {
+          s.close((err) => (err ? reject(err) : resolve()));
+        }),
+    ),
+  );
+});
 
 beforeAll(async () => {
   await new Promise<void>((resolve) => {
@@ -119,5 +207,452 @@ describe("server bubble routes (Phase 0.5-H)", () => {
   it("/bubble/content/extra (= 余計なセグメント) → 404", async () => {
     const res = await fetch(`${baseUrl}/bubble/content/extra`);
     expect(res.status).toBe(404);
+  });
+});
+
+describe("GET /health", () => {
+  it("Redis 未接続 → 503 + degraded (= listen しているだけでは成功にしない)", async () => {
+    const { freshBaseUrl } = await startFreshServer(UNREACHABLE_REDIS_URL);
+    const res = await fetch(`${freshBaseUrl}/health`);
+    expect(res.status).toBe(503);
+    expect(res.headers.get("content-type")).toContain("application/json");
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(await res.json()).toEqual({
+      status: "degraded",
+      stream: TEST_STREAM,
+      redis: { sub: false, pub: false },
+      consumer: "stopped",
+      ws_clients: NO_WS_CLIENTS,
+    });
+  });
+
+  it("REDIS_URL が空 → 200 + disabled (= Consumer を動かさない設定は異常ではない)", async () => {
+    const { freshBaseUrl } = await startFreshServer("");
+    const res = await fetch(`${freshBaseUrl}/health`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      status: "disabled",
+      stream: TEST_STREAM,
+      ws_clients: NO_WS_CLIENTS,
+    });
+  });
+
+  // 別のモードで動いているサービスを見分ける材料なので、読み先を本文からそのまま確かめる。
+  it.each([
+    ["aibyss:events-dev", "aibyss:events-dev"],
+    ["aibyss:events", "aibyss:events"],
+    [null, "aibyss:events"],
+  ])("REDIS_STREAM_KEY が %s → stream は %s", async (streamKey, expected) => {
+    const { freshBaseUrl } = await startFreshServer("", streamKey);
+    const res = await fetch(`${freshBaseUrl}/health`);
+    expect(((await res.json()) as { stream: unknown }).stream).toBe(expected);
+  });
+
+  it("sub と pub がどちらも ready で Consumer が動いている → 200 + ok", () => {
+    expect(
+      evaluateHealth({
+        redisEnabled: true,
+        stream: TEST_STREAM,
+        subReady: true,
+        pubReady: true,
+        consumerRunning: true,
+        readAgeMs: 0,
+        wsClients: NO_WS_CLIENTS,
+      }),
+    ).toEqual({
+      httpStatus: 200,
+      body: { status: "ok", stream: TEST_STREAM, ws_clients: NO_WS_CLIENTS },
+    });
+  });
+
+  // どれか 1 つでも欠けたら字幕は届かないので、1 つずつ落として 503 になることを確かめる。
+  it.each([
+    ["sub が未接続", { subReady: false, pubReady: true, consumerRunning: true, readAgeMs: 0 }, "running"],
+    ["pub が未接続", { subReady: true, pubReady: false, consumerRunning: true, readAgeMs: 0 }, "running"],
+    ["Consumer が停止", { subReady: true, pubReady: true, consumerRunning: false, readAgeMs: 0 }, "stopped"],
+    // 接続を保ったまま Redis が答えなくなると、isReady もループの生存も変わらない。
+    ["読み取りが 10 秒を超えて返らない", { subReady: true, pubReady: true, consumerRunning: true, readAgeMs: 10_001 }, "stale"],
+    ["動いているのに読み取りの記録がない", { subReady: true, pubReady: true, consumerRunning: true, readAgeMs: null }, "stale"],
+    ["止まったループの古い記録", { subReady: true, pubReady: true, consumerRunning: false, readAgeMs: 10_001 }, "stopped"],
+  ] as const)("%s → 503 + degraded", (_label, inputs, consumer) => {
+    expect(
+      evaluateHealth({ redisEnabled: true, stream: TEST_STREAM, wsClients: NO_WS_CLIENTS, ...inputs }),
+    ).toEqual({
+      httpStatus: 503,
+      body: {
+        status: "degraded",
+        stream: TEST_STREAM,
+        redis: { sub: inputs.subReady, pub: inputs.pubReady },
+        consumer,
+        ws_clients: NO_WS_CLIENTS,
+      },
+    });
+  });
+
+  it("読み取りからちょうど 10 秒なら、まだ 200 + ok", () => {
+    expect(
+      evaluateHealth({
+        redisEnabled: true,
+        stream: TEST_STREAM,
+        subReady: true,
+        pubReady: true,
+        consumerRunning: true,
+        readAgeMs: 10_000,
+        wsClients: NO_WS_CLIENTS,
+      }).httpStatus,
+    ).toBe(200);
+  });
+
+  it("REDIS_URL が空なら接続の状態を見ない", () => {
+    expect(
+      evaluateHealth({
+        redisEnabled: false,
+        stream: TEST_STREAM,
+        subReady: false,
+        pubReady: false,
+        consumerRunning: false,
+        readAgeMs: null,
+        wsClients: NO_WS_CLIENTS,
+      }),
+    ).toEqual({
+      httpStatus: 200,
+      body: { status: "disabled", stream: TEST_STREAM, ws_clients: NO_WS_CLIENTS },
+    });
+  });
+});
+
+describe("GET /health の ws_clients", () => {
+  it("127.0.0.1 から /ws へ繋ぐと loopback に数え、切断すると減る", async () => {
+    const { freshBaseUrl, freshWsUrl } = await startFreshServer("");
+    const ws = new WSClient(freshWsUrl);
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", reject);
+    });
+    expect(await fetchWsClients(freshBaseUrl)).toEqual({ total: 1, loopback: 1, lan: 0 });
+
+    ws.close();
+    await new Promise<void>((resolve) => ws.once("close", () => resolve()));
+    expect(await fetchWsClients(freshBaseUrl)).toEqual(NO_WS_CLIENTS);
+  });
+
+  it.each([
+    ["127.0.0.1", "loopback"],
+    ["::1", "loopback"],
+    ["::ffff:127.0.0.1", "loopback"],
+    ["192.0.2.10", "lan"],
+    ["::ffff:192.0.2.10", "lan"],
+    ["2001:db8::10", "lan"],
+  ])("接続元 %s → %s", async (remoteAddress, origin) => {
+    const { mod, freshBaseUrl } = await startFreshServer("");
+    connectFakeClient(mod, remoteAddress);
+    expect(await fetchWsClients(freshBaseUrl)).toEqual({
+      total: 1,
+      loopback: origin === "loopback" ? 1 : 0,
+      lan: origin === "lan" ? 1 : 0,
+    });
+  });
+
+  it("loopback と LAN を別々に数え、合計を total に出す", async () => {
+    const { mod, freshBaseUrl } = await startFreshServer("");
+    connectFakeClient(mod, "127.0.0.1");
+    connectFakeClient(mod, "192.0.2.10");
+    connectFakeClient(mod, "192.0.2.11");
+    expect(await fetchWsClients(freshBaseUrl)).toEqual({ total: 3, loopback: 1, lan: 2 });
+  });
+
+  it("OPEN でないクライアントは数えない", async () => {
+    const { mod, freshBaseUrl } = await startFreshServer("");
+    const closing = connectFakeClient(mod, "192.0.2.10");
+    expect(await fetchWsClients(freshBaseUrl)).toEqual({ total: 1, loopback: 0, lan: 1 });
+
+    closing.readyState = WSClient.CLOSING;
+    expect(await fetchWsClients(freshBaseUrl)).toEqual(NO_WS_CLIENTS);
+
+    connectFakeClient(mod, "192.0.2.11", WSClient.CLOSED);
+    expect(await fetchWsClients(freshBaseUrl)).toEqual(NO_WS_CLIENTS);
+  });
+
+  it.each(["close", "error"])("%s で一覧から外れる", async (eventName) => {
+    const { mod, freshBaseUrl } = await startFreshServer("");
+    const client = connectFakeClient(mod, "192.0.2.10");
+    client.emit(eventName);
+    // readyState は OPEN のままなので、0 件なら一覧から外れたと分かる。
+    expect(await fetchWsClients(freshBaseUrl)).toEqual(NO_WS_CLIENTS);
+  });
+
+  it("Redis 未接続の 503 でも接続数を返す", async () => {
+    const { mod, freshBaseUrl } = await startFreshServer(UNREACHABLE_REDIS_URL);
+    connectFakeClient(mod, "192.0.2.10");
+    const res = await fetch(`${freshBaseUrl}/health`);
+    expect(res.status).toBe(503);
+    const body = (await res.json()) as { ws_clients: unknown };
+    expect(body.ws_clients).toEqual({ total: 1, loopback: 0, lan: 1 });
+  });
+
+  it("接続元のアドレスは本文に出さない (= /health は認証なしで LAN に出るため)", async () => {
+    const { mod, freshBaseUrl } = await startFreshServer("");
+    connectFakeClient(mod, "192.0.2.10");
+    const res = await fetch(`${freshBaseUrl}/health`);
+    expect(await res.text()).not.toContain("192.0.2.10");
+  });
+});
+
+describe("resolveHudHost", () => {
+  // 空を listen へそのまま渡すと全 NIC で待ち受けるので、値を消しただけで認証のない HUD が LAN へ出る。
+  it.each([[undefined], [""], ["  "]])("未指定の %j → 127.0.0.1", (raw) => {
+    expect(resolveHudHost(raw)).toBe("127.0.0.1");
+  });
+
+  // Node は localhost を ::1 へ解決することがあり、127.0.0.1 を見る起動の点検と食い違う。
+  it.each([["localhost"], [" localhost "], ["LOCALHOST"]])("%j → 127.0.0.1", (raw) => {
+    expect(resolveHudHost(raw)).toBe("127.0.0.1");
+  });
+
+  it.each([
+    ["0.0.0.0", "0.0.0.0"],
+    [" 0.0.0.0 ", "0.0.0.0"],
+    ["192.0.2.10", "192.0.2.10"],
+  ])("明示のアドレス %j → %j", (raw, expected) => {
+    expect(resolveHudHost(raw)).toBe(expected);
+  });
+});
+
+describe("resolveHudPort", () => {
+  // 空を parseInt へそのまま渡すと NaN になり、起動の点検は通るのに listen だけが落ちる。
+  it.each([[undefined], [""], ["  "]])("未指定の %j → 3200", (raw) => {
+    expect(resolveHudPort(raw)).toBe(3200);
+  });
+
+  it.each([
+    ["13200", 13200],
+    [" 13200 ", 13200],
+  ])("明示のポート %j → %j", (raw, expected) => {
+    expect(resolveHudPort(raw)).toBe(expected);
+  });
+
+  // 書き損じを既定のポートへ戻すと、設定とは別のポートで黙って動く。listen の失敗で止まるよう NaN のまま返す。
+  it("読めない値は既定へ戻さず NaN のまま", () => {
+    expect(resolveHudPort("oops")).toBeNaN();
+  });
+});
+
+describe("resolveStaleEventSec", () => {
+  // 古い event を ack だけにする境目。空や書き損じで 0 にすると、全部の event を古いとみなして字幕が出なくなる。
+  it.each([[undefined], [""], ["  "], ["0"], ["-5"], ["oops"]])("未指定や使えない値の %j → 60", (raw) => {
+    expect(resolveStaleEventSec(raw)).toBe(60);
+  });
+
+  it.each([
+    ["30", 30],
+    [" 120 ", 120],
+    ["0.5", 0.5],
+  ])("明示の値 %j → %j", (raw, expected) => {
+    expect(resolveStaleEventSec(raw)).toBe(expected);
+  });
+});
+
+describe("redactRedisUrl", () => {
+  it.each([
+    ["redis://127.0.0.1:6379", "redis://127.0.0.1:6379"],
+    ["redis://:MARKER@127.0.0.1:6379", "redis://127.0.0.1:6379"],
+    ["redis://MARKER:MARKER@redis.example:6380", "redis://redis.example:6380"],
+    ["rediss://:MARKER%40@redis.example:6380", "rediss://redis.example:6380"],
+    ["redis://:MARKER@[::1]:6379", "redis://[::1]:6379"],
+    ["redis:///2", "redis://"],
+    // URL の書き方を間違えると、パスワードの一部がパスやクエリへ入ることがある。
+    ["redis://127.0.0.1:6379/MARKER?MARKER#MARKER", "redis://127.0.0.1:6379"],
+  ])("%s → %s", (raw, expected) => {
+    expect(redactRedisUrl(raw)).toBe(expected);
+  });
+
+  // パスワードに / や # をそのまま書くと URL として読めず、値を丸ごと出すと秘匿値が画面へ残る。
+  // URL はスキームを小文字へ直して返すので、小文字へ揃えて比べる。そのまま比べると、MARKER:abc の
+  // パスワードが marker:// の形で画面へ出ても見つけられない。
+  it.each([["redis://:MARK/ER@127.0.0.1:6379"], ["redis://:MARK#ER@127.0.0.1:6379"], ["MARKER"], ["MARKER:abc"], [""]])(
+    "読めない %j は値を出さない",
+    (raw) => {
+      const shown = redactRedisUrl(raw).toLowerCase();
+      expect(shown).not.toContain("mark");
+      expect(shown).not.toContain("er");
+      expect(shown.length).toBeGreaterThan(0);
+    },
+  );
+
+  it("読めない URL は createClient へ渡さず、起動失敗のログへ値を出さない", async () => {
+    // 実物の createClient は URL を読めないと、値を input に入れた TypeError を投げる (接続はしない)。
+    const { mod } = await startFreshServer("redis://:MARK/ER@127.0.0.1:1");
+    const err: unknown = await mod.startRedis().then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(Error);
+    expect(inspect(err)).not.toContain("MARK/ER");
+  });
+});
+
+/** / のインライン script が触る範囲だけを持つ、偽の DOM 要素。 */
+class FakeElement {
+  className = "";
+  textContent = "";
+  children: Array<FakeElement | string> = [];
+  /** classList で今付いているクラス。 */
+  readonly classes = new Set<string>();
+  classList = {
+    add: (name: string): void => void this.classes.add(name),
+    remove: (name: string): void => void this.classes.delete(name),
+  };
+
+  append(...nodes: Array<FakeElement | string>): void {
+    this.children.push(...nodes);
+  }
+
+  prepend(node: FakeElement): void {
+    this.children.unshift(node);
+  }
+}
+
+/** テストから受信と切断を起こせる、偽の WebSocket。 */
+class FakeWebSocket {
+  onopen = (): void => {};
+  onmessage = (_e: { data: string }): void => {};
+  onclose = (): void => {};
+  onerror = (_e: unknown): void => {};
+
+  constructor(readonly url: string) {}
+}
+
+/**
+ * / のインライン script を実ブラウザなしで動かす。
+ *
+ * WHY: このページは受信経路が消えても HTTP では 200 を返し続けるので、文字列の確認だけでは
+ *      受信から字幕の表示までが繋がっていることを確かめられない。依存を増やさないよう、DOM は
+ *      script が触る範囲だけを偽物で用意する。ページは別の PC から開かれた想定にしておく。
+ *
+ * @param html / の HTML
+ * @returns 要素の取得関数、作られた WebSocket の一覧、予約されたタイマーとその待ち時間の一覧
+ */
+function runIndexScript(html: string) {
+  const script = /<script>([\s\S]*?)<\/script>/.exec(html)?.[1];
+  if (!script) throw new Error("/ の HTML にインライン script が見つからない");
+
+  const elements = new Map<string, FakeElement>();
+  const element = (id: string): FakeElement => {
+    const found = elements.get(id) ?? new FakeElement();
+    elements.set(id, found);
+    return found;
+  };
+  const sockets: FakeWebSocket[] = [];
+  const timers: Array<() => void> = [];
+  const timerDelays: number[] = [];
+
+  runInNewContext(script, {
+    document: { getElementById: element, createElement: () => new FakeElement() },
+    WebSocket: class extends FakeWebSocket {
+      constructor(url: string) {
+        super(url);
+        sockets.push(this);
+      }
+    },
+    location: { protocol: "http:", host: "192.0.2.10:3200" },
+    setTimeout: (fn: () => void, delay: number) => {
+      timerDelays.push(delay);
+      return timers.push(fn);
+    },
+    clearTimeout: () => {},
+    console,
+  });
+  return { element, sockets, timers, timerDelays };
+}
+
+describe("GET / (字幕 HUD)", () => {
+  /** / の HTML を実際の route から取得する。 */
+  async function fetchIndexHtml(): Promise<string> {
+    const res = await fetch(`${baseUrl}/`);
+    expect(res.status).toBe(200);
+    return res.text();
+  }
+
+  it("EventSource を使わず /ws を使う", async () => {
+    const html = await fetchIndexHtml();
+    expect(html).not.toContain("EventSource");
+    expect(html).not.toContain("/sse");
+    expect(html).toContain("/ws");
+  });
+
+  it("本文を innerHTML へ入れない (= 字幕が HTML として解釈されない)", async () => {
+    expect(await fetchIndexHtml()).not.toContain("innerHTML");
+  });
+
+  it("開いたページと同じ host の /ws へ繋ぐ", async () => {
+    const { sockets } = runIndexScript(await fetchIndexHtml());
+    expect(sockets.map((s) => s.url)).toEqual(["ws://192.0.2.10:3200/ws"]);
+  });
+
+  it("hud.caption を受けると字幕とログに本文を文字列のまま出す", async () => {
+    const { element, sockets } = runIndexScript(await fetchIndexHtml());
+    const text = "<img src=x onerror=alert(1)>";
+
+    sockets[0].onmessage({
+      data: JSON.stringify({ type: "hud.caption", payload: { text, display_ms: 1000 } }),
+    });
+
+    expect(element("caption-area").textContent).toBe(text);
+    const [entry] = element("log-entries").children as FakeElement[];
+    const [typeEl, , textEl] = entry.children as FakeElement[];
+    expect(typeEl.textContent).toBe("hud.caption");
+    expect(textEl.textContent).toBe(text);
+  });
+
+  it("hud.caption の字幕は display_ms の後に消える", async () => {
+    const { element, sockets, timers, timerDelays } = runIndexScript(await fetchIndexHtml());
+
+    sockets[0].onmessage({
+      data: JSON.stringify({ type: "hud.caption", payload: { text: "字幕", display_ms: 1500 } }),
+    });
+    expect(element("caption-area").classes.has("visible")).toBe(true);
+    expect(timerDelays).toEqual([1500]);
+
+    timers[0]();
+    expect(element("caption-area").classes.has("visible")).toBe(false);
+  });
+
+  it("bubble.update はログにだけ出し、字幕は変えない", async () => {
+    const { element, sockets } = runIndexScript(await fetchIndexHtml());
+
+    sockets[0].onmessage({
+      data: JSON.stringify({ type: "bubble.update", payload: { text: "考えています" } }),
+    });
+
+    const [entry] = element("log-entries").children as FakeElement[];
+    const [typeEl, , textEl] = entry.children as FakeElement[];
+    expect(typeEl.textContent).toBe("bubble.update");
+    expect(textEl.textContent).toBe("考えています");
+    expect(element("caption-area").textContent).toBe("");
+    expect(element("caption-area").classes.has("visible")).toBe(false);
+  });
+
+  it("接続と切断を表示し、切断後に繋ぎ直す", async () => {
+    const { element, sockets, timers } = runIndexScript(await fetchIndexHtml());
+
+    sockets[0].onopen();
+    expect(element("status").className).toBe("connected");
+
+    sockets[0].onclose();
+    expect(element("status").className).toBe("disconnected");
+    expect(sockets.length).toBe(1);
+
+    timers[0]();
+    expect(sockets.length).toBe(2);
+  });
+
+  it("error では繋ぎ直さない (= 続く close に任せて接続を二重にしない)", async () => {
+    const { sockets, timers } = runIndexScript(await fetchIndexHtml());
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    sockets[0].onerror(new Error("connection refused"));
+
+    expect(timers).toEqual([]);
+    warn.mockRestore();
   });
 });

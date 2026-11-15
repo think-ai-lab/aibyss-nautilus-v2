@@ -4,13 +4,15 @@
  * - GET /        → public/index.html
  * - GET /ws      → WebSocket (= Phase 0.5-L、per-origin 接続上限 6 突破用、
  *                  bubble.html + status.html の両方が接続)
+ * - GET /health  → 読んでいるストリーム、Redis の接続、Consumer ループの生死と読み取りの鮮度、
+ *                  WebSocket の接続数 (起動の点検が読む)
  * - Redis Streams Consumer: tts.done を購読 → hud.caption を生成・publish
  */
 
 import "dotenv/config";
 import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
-import { createClient } from "redis";
+import { hostname } from "node:os";
 import { WebSocketServer, WebSocket as WSClient } from "ws";
 import {
   buildHudCaption,
@@ -18,15 +20,18 @@ import {
   normalizeBubbleCategory,
   type EventEnvelope,
 } from "./events.js";
-import { ensureConsumerGroup, publishEvent } from "./bus.js";
+import { createBusClient, ensureConsumerGroup, publishEvent, type RedisClient } from "./bus.js";
 
 // WHY: Windows の localhost は ::1 を先に試すので、IPv4 だけで待ち受ける Redis だと接続ごとに
 //      約 2 秒失う。loopback の IPv4 を直接指す。
 const REDIS_URL = process.env.REDIS_URL ?? "redis://127.0.0.1:6379";
 const STREAM_KEY = process.env.REDIS_STREAM_KEY ?? "aibyss:events";
-const PORT = parseInt(process.env.V2_HUD_PORT ?? "3200", 10);
+// テストが main() を走らせずに配線を確かめられるよう export している (server.wiring.test.ts)。
+export const PORT = resolveHudPort(process.env.V2_HUD_PORT);
 const CONSUMER_GROUP = "cg-v2";
-const CONSUMER_NAME = `v2-${process.pid}`;
+// WHY: プロセス ID を入れない。名前が同じなら、再起動した V2 は前のプロセスが ack しないまま残した分 (PEL) を
+//      自分の分として読み直せる。名前が毎回変わると、残した分は誰にも読まれず、group に名前だけが溜まる。
+const CONSUMER_NAME = `v2-${hostname()}`;
 
 // public/*.html をサーバ起動時に読み込む
 const INDEX_HTML = readFileSync(new URL("../public/index.html", import.meta.url), "utf-8");
@@ -90,20 +95,91 @@ const ALLOWED_BUBBLE_ROUTES = new Set<string>([
 // Phase 0.5-L: WebSocket クライアント管理。Chromium per-origin HTTP 接続上限 6 が
 // 8 sources で抵触する事象 (= 旧 SSE 設計) に対し、上限 255 の WebSocket に移行。
 // L-5 で旧 SSE 経路 + sseClients を物理削除済 (= bubble.html / status.html とも WS 化)。
-const wsClients = new Set<WSClient>();
-const wss = new WebSocketServer({ noServer: true });
-wss.on("connection", (ws) => {
-  wsClients.add(ws);
+//
+// 接続元は /health で数えるために区分だけを持つ (OBS の PC が繋がっていないことを見つけるため)。
+// /health は認証なしで LAN に出るので、アドレス自体は持たない。
+type WsClientOrigin = "loopback" | "lan";
+
+// Node が loopback の接続元を報告するときの表記。::ffff: 付きは IPv6 で待ち受けたときの IPv4 接続。
+const LOOPBACK_ADDRESSES = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
+
+const wsClients = new Map<WSClient, WsClientOrigin>();
+
+// 生存確認の間隔。前の周期の ping に答えなかった相手を、次の周期で切る。
+// WHY: 相手が FIN を送らずに消えると (OBS の PC のスリープ、NIC の切り替えなど)、こちらから送るまで
+//      OS は気づかず OPEN のまま残る。発話のない配信前の点検では送信が起きないので、/health の接続数が
+//      繋がっていない PC を数え続ける。ブラウザは ping へ自動で pong を返すので、HTML の変更は要らない。
+const WS_HEARTBEAT_MS = 15_000;
+
+// ping を送って、まだ pong が返っていないクライアント。切断後に消し忘れないよう WeakSet で持つ。
+const awaitingPong = new WeakSet<WSClient>();
+
+// テストが任意の接続元からの接続を流し込めるよう export している (server.routes.test.ts)。
+export const wss = new WebSocketServer({ noServer: true });
+wss.on("connection", (ws, req) => {
+  // remoteAddress は切断後に読めなくなるので、接続した時点で区分を決めて持っておく。
+  const address = req.socket.remoteAddress;
+  wsClients.set(ws, address !== undefined && LOOPBACK_ADDRESSES.has(address) ? "loopback" : "lan");
+  ws.on("pong", () => awaitingPong.delete(ws));
   ws.on("close", () => wsClients.delete(ws));
   ws.on("error", () => wsClients.delete(ws));
 });
+
+/** /health が返す WebSocket クライアントの数。 */
+export interface WsClientCounts {
+  total: number;
+  loopback: number;
+  lan: number;
+}
+
+/**
+ * 開いている WebSocket クライアントを接続元の区分ごとに数える。
+ *
+ * WHY: 閉じる途中のものまで数えると、OBS の PC が切れた直後も繋がっているように見える。
+ *
+ * @returns OPEN のクライアントの数
+ */
+function countWsClients(): WsClientCounts {
+  const counts: WsClientCounts = { total: 0, loopback: 0, lan: 0 };
+  for (const [ws, origin] of wsClients) {
+    if (ws.readyState !== WSClient.OPEN) continue;
+    counts.total += 1;
+    counts[origin] += 1;
+  }
+  return counts;
+}
+
+/**
+ * 前の周期の ping に答えなかったクライアントを切り、残りへ ping を送る。
+ *
+ * main() がタイマーで WS_HEARTBEAT_MS ごとに呼ぶ。応答しない相手は 2 周期以内に一覧から消える。
+ * テストが時間に頼らず周期を進められるよう export している。
+ */
+export function sweepWsClients(): void {
+  for (const ws of wsClients.keys()) {
+    // 閉じる途中のものは close イベントで一覧から外れるので、ここでは触らない。
+    if (ws.readyState !== WSClient.OPEN) continue;
+    if (awaitingPong.has(ws)) {
+      wsClients.delete(ws);
+      ws.terminate();
+      continue;
+    }
+    awaitingPong.add(ws);
+    try {
+      ws.ping();
+    } catch {
+      // WHY: タイマーの中の例外はプロセスごと落とすので、1 つの接続の不調を HUD 全体へ広げない。
+      //      送れなかった相手は pong を返さないので、次の周期で切られる。
+    }
+  }
+}
 
 export function broadcast(caption: EventEnvelope): void {
   const data = JSON.stringify(caption);
   // WebSocket 経路 (= Phase 0.5-L 唯一の broadcast 経路)。 readyState ガード +
   // send try/catch で broadcast 中の close race を防衛、CLOSING/CLOSED は skip +
   // 例外時は wsClients から削除して loop 続行。
-  for (const ws of wsClients) {
+  for (const ws of wsClients.keys()) {
     if (ws.readyState !== WSClient.OPEN) continue;
     try {
       ws.send(data);
@@ -113,84 +189,413 @@ export function broadcast(caption: EventEnvelope): void {
   }
 }
 
-async function startConsumeLoop(
-  subClient: ReturnType<typeof createClient>,
-  pubClient: ReturnType<typeof createClient>
+// ── Consumer ─────────────────────────────────────────────────────
+
+/** 1 回の読み取りの上限件数と、新着を待つ時間。 */
+const READ_COUNT = 10;
+const READ_BLOCK_MS = 2000;
+
+/**
+ * Redis の失敗の後に待つ時間 (ミリ秒)。
+ * WHY: 読み取りの鮮度の判定 (READ_STALE_AFTER_MS = 10 秒) より十分短くする。
+ */
+const RETRY_DELAY_MS = 1000;
+
+/**
+ * 他の consumer 名の未 ack を引き取るまでの待ち (ミリ秒)。
+ * WHY: 旧版は consumer 名にプロセス ID を入れていたので、落ちたプロセスの未 ack は誰にも読み直されずに残る。
+ *      動いている別の V2 が処理している最中の分は横取りしないよう、しばらく放置されたものだけを引き取る。
+ */
+const ORPHAN_MIN_IDLE_MS = 30_000;
+
+/** XAUTOCLAIM を何ページまで送るか。応答が想定外でも回り続けないための上限。 */
+const ORPHAN_MAX_PAGES = 1000;
+
+/**
+ * V2_STALE_EVENT_SEC を秒数として読む。
+ *
+ * @param raw 環境変数の値
+ * @returns 正の数ならその値。未設定、空、読めない値は 60
+ */
+export function resolveStaleEventSec(raw: string | undefined): number {
+  const text = raw?.trim();
+  const value = Number(text);
+  return text && Number.isFinite(value) && value > 0 ? value : 60;
+}
+
+/**
+ * これより古い event は ack だけにする (秒)。
+ * WHY: V2 が止まっていた間の分や、prod を久しぶりに起動したときの未読 (cg-v2 に残っている) を、古い bubble や
+ *      字幕として OBS へ一斉に流さない。hud.caption も作り直さない (正史へ遅れた字幕を足さない)。
+ */
+const STALE_EVENT_SEC = resolveStaleEventSec(process.env.V2_STALE_EVENT_SEC);
+
+/** Consumer ループの設定。startRedis() は既定の値を渡し、統合テストは自分のストリームを渡す。 */
+export interface ConsumerOptions {
+  streamKey: string;
+  group: string;
+  consumerName: string;
+  /** これより古い event は ack だけにする (秒)。 */
+  staleEventSec: number;
+  /** Redis の失敗の後に待つ時間 (ミリ秒)。 */
+  retryDelayMs: number;
+  /** 他の consumer 名の未 ack を引き取るまでの待ち (ミリ秒)。省略時は 30 秒。 */
+  orphanMinIdleMs?: number;
+  /** abort されたらループを抜ける (テストの後片付け用)。 */
+  signal?: AbortSignal;
+}
+
+/** startRedis() が使う設定。 */
+function defaultConsumerOptions(): ConsumerOptions {
+  return {
+    streamKey: STREAM_KEY,
+    group: CONSUMER_GROUP,
+    consumerName: CONSUMER_NAME,
+    staleEventSec: STALE_EVENT_SEC,
+    retryDelayMs: RETRY_DELAY_MS,
+  };
+}
+
+/**
+ * Redis への呼び出しの失敗。Consumer ループはこれだけを待ってからやり直し、それ以外の例外では抜ける。
+ *
+ * WHY: 何でもやり直すと、コードの不具合で毎回落ちていても読み取りの鮮度は保たれ、/health が ok のまま
+ *      止まって見える。想定外の例外では抜けて、/health を consumer: stopped にする。
+ */
+class RedisCallError extends Error {
+  constructor(readonly original: unknown) {
+    super(original instanceof Error ? original.message : String(original));
+    this.name = "RedisCallError";
+  }
+}
+
+/** Redis への呼び出しを包み、失敗を RedisCallError にする。 */
+async function redisCall<T>(call: () => Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (err) {
+    throw new RedisCallError(err);
+  }
+}
+
+/**
+ * XREADGROUP の 1 件。
+ *
+ * PEL に残ったままストリームから消された entry について: node-redis は (v4 も v6.3 も)、その返り ([id, nil]) を変換できず、
+ * XREADGROUP の呼び出しごと TypeError で失敗する (Consumer ループは Redis の失敗としてやり直し続け、/health は stale)。
+ * 今は L2 が MAXLEN を付けず、XDEL もしないので起きない。MAXLEN を入れるときに対処する。
+ * message の null は、それを変換できる版のための備え。
+ */
+type StreamEntry = { id: string; message: Record<string, string> | null } | null;
+
+/** XREADGROUP の戻りから、メッセージを順に取り出す (null は新着なし)。 */
+function messagesOf(results: ReadonlyArray<{ messages: ReadonlyArray<StreamEntry> }> | null): StreamEntry[] {
+  if (!results) return [];
+  return results.flatMap((stream) => [...stream.messages]);
+}
+
+/**
+ * event の ts が staleEventSec より古いか。ts が読めないときは古いと決めつけない (流す)。
+ */
+function isStaleEvent(ts: unknown, staleEventSec: number): boolean {
+  if (typeof ts !== "string") return false;
+  const at = Date.parse(ts);
+  return Number.isFinite(at) && Date.now() - at > staleEventSec * 1000;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * event から、publish する字幕と、そのまま流す event を作る。
+ *
+ * @throws 字幕を作れないとき (スキーマ検証の失敗など)
+ */
+function buildOutbound(event: EventEnvelope): { caption?: EventEnvelope; raw?: EventEnvelope } {
+  if (event.type === "tts.done") {
+    // G-6: buildHudCaption 内でスキーマ検証済み
+    return { caption: buildHudCaption(event) };
+  }
+
+  if (event.type === "bubble.update") {
+    // Phase 0.5-E: bubble 3 系統分離の後方互換 mapping。
+    // L2 が旧 category ("speech" / "handraise") で publish した場合に、
+    // V2 で新名 ("speech_status" / "raisehand") に正規化してから下流に流す。
+    // これにより L2/V2 deploy 順序が乱れた場合でも HUD 表示崩れを防ぐ
+    // (= bubble.html 側でも同等の mapping を実装、二重防衛)。
+    event.payload.category = normalizeBubbleCategory(event.payload.category as string | undefined);
+    // IR-1: 開発者 HUD 向け hud.caption を生成・publish / IR-2: OBS 吹き出し向けに生の bubble.update を転送
+    return { caption: buildHudCaptionFromBubble(event), raw: event };
+  }
+
+  // Phase 0.5-B-α (L2 側で発行): キャラクター内部状態
+  // (Ready/Thinking/ToolCalling/Raisehand/Talking) を /status dashboard に
+  // 転送する。新規 hud.caption は生成せず、生 event を素通し。
+  // 受信側 (status.html) が payload.character / payload.status / payload.metadata
+  // を解釈してカードを更新する。未対応 type は ACK のみで影響なし (後方互換)。
+  if (event.type === "character.status.update") {
+    return { raw: event };
+  }
+
+  return {};
+}
+
+/**
+ * 1 件を処理する。
+ *
+ * - 直しようがないもの (event の欠落、JSON 不正、オブジェクトでない JSON、字幕を作れない) は、ログを出して ack する
+ * - 自分が出した hud.caption と、古い event は ack だけにする
+ * - publish と ack の失敗 (Redis が切れた) は ack せずに投げる。つなぎ直した後、自分の PEL から読み直して
+ *   作り直す (G-5: publish に成功してから ack する)
+ *
+ * @throws RedisCallError publish か ack に失敗したとき
+ */
+async function processMessage(
+  subClient: RedisClient,
+  pubClient: RedisClient,
+  entry: StreamEntry,
+  options: ConsumerOptions,
 ): Promise<void> {
-  await ensureConsumerGroup(subClient);
+  // ID も分からないものは ack できないので、飛ばす (XREADGROUP がこの形を返すことはないはず)
+  if (!entry) return;
+  const ack = (): Promise<number> => redisCall(() => subClient.xAck(options.streamKey, options.group, entry.id));
 
-  for (;;) {
-    const results = await subClient.xReadGroup(
-      CONSUMER_GROUP,
-      CONSUMER_NAME,
-      [{ key: STREAM_KEY, id: ">" }],
-      { COUNT: 10, BLOCK: 2000 }
+  const raw = entry.message?.["event"];
+  if (!raw) {
+    await ack();
+    return;
+  }
+
+  let event: EventEnvelope;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new Error("JSON がオブジェクトではありません");
+    }
+    event = parsed as EventEnvelope;
+  } catch (err) {
+    console.error("[v2] 読めない event を捨てます:", entry.id, err instanceof Error ? err.message : err);
+    await ack();
+    return;
+  }
+
+  // hud.caption は自身が publish したものなので再処理しない (再発行ループ防止)
+  if (event.type === "hud.caption" || isStaleEvent(event.ts, options.staleEventSec)) {
+    await ack();
+    return;
+  }
+
+  let outbound: { caption?: EventEnvelope; raw?: EventEnvelope };
+  try {
+    outbound = buildOutbound(event);
+  } catch (err) {
+    console.error("[v2] メッセージ処理エラー (破棄):", entry.id, err);
+    await ack();
+    return;
+  }
+
+  if (outbound.caption) {
+    const caption = outbound.caption;
+    await redisCall(() => publishEvent(pubClient, caption, options.streamKey));
+    broadcast(caption);
+  }
+  if (outbound.raw) {
+    broadcast(outbound.raw);
+  }
+  await ack();
+}
+
+/**
+ * 他の consumer 名が ack しないまま残した分を、自分の PEL へ引き取る。
+ * 引き取った分は、次に自分の PEL を読むときに処理される (古いものは ack だけで片付く)。
+ */
+async function claimOrphans(subClient: RedisClient, options: ConsumerOptions): Promise<void> {
+  let start = "0-0";
+  let claimed = 0;
+  for (let page = 0; page < ORPHAN_MAX_PAGES; page++) {
+    const reply = await redisCall(() =>
+      subClient.xAutoClaim(
+        options.streamKey,
+        options.group,
+        options.consumerName,
+        options.orphanMinIdleMs ?? ORPHAN_MIN_IDLE_MS,
+        start,
+        { COUNT: 100 },
+      ),
     );
+    const nextId = String(reply?.nextId ?? "0-0");
+    claimed += reply?.messages?.length ?? 0;
+    if (nextId === "0-0" || nextId === start) break;
+    start = nextId;
+  }
+  if (claimed > 0) {
+    console.warn(`[v2] ack されないまま残っていた ${claimed} 件を引き取りました (古いものは ack だけで片付きます)`);
+  }
+}
 
-    if (!results) continue;
+/**
+ * 自分の PEL を先に読み、空なら新着を読んで処理する (1 周分)。
+ *
+ * WHY: publish に失敗して ack しなかった分は PEL に残る。つなぎ直した後に新着より先に読み直して、作り直す。
+ *
+ * 読み取りの鮮度 (lastReadAt) は、PEL が空と分かったとき、新着の読み取りが返ったとき、1 件を片付けた (ack した)
+ * ときに記録する。
+ * WHY: PEL に残りがあるときは、読めただけでは記録しない。publish だけが失敗し続ける (Redis のメモリ不足で XADD だけが
+ *      拒まれる、など) と、毎周 PEL の先頭を読めてしまい、字幕を 1 件も出せないまま /health が 200 になるため。
+ */
+async function readAndProcess(subClient: RedisClient, pubClient: RedisClient, options: ConsumerOptions): Promise<void> {
+  let entries = messagesOf(
+    await redisCall(() =>
+      subClient.xReadGroup(options.group, options.consumerName, [{ key: options.streamKey, id: "0" }], {
+        COUNT: READ_COUNT,
+      }),
+    ),
+  );
+  if (entries.length === 0) {
+    // 詰まっている 1 件がないと分かったので、進んでいる。
+    lastReadAt = performance.now();
+    entries = messagesOf(
+      await redisCall(() =>
+        subClient.xReadGroup(options.group, options.consumerName, [{ key: options.streamKey, id: ">" }], {
+          COUNT: READ_COUNT,
+          BLOCK: READ_BLOCK_MS,
+        }),
+      ),
+    );
+    // 新着なしの null も「Redis と話せている」証拠なので、中身を見る前に記録する。
+    lastReadAt = performance.now();
+  }
+  for (const entry of entries) {
+    await processMessage(subClient, pubClient, entry, options);
+    // 片付けた (ack した) ので進んだ。失敗した 1 件では例外で抜けるので、ここへは来ない。
+    lastReadAt = performance.now();
+  }
+}
 
-    for (const stream of results) {
-      for (const msg of stream.messages) {
-        try {
-          const raw = msg.message["event"];
-          if (!raw) {
-            await subClient.xAck(STREAM_KEY, CONSUMER_GROUP, msg.id);
-            continue;
-          }
-
-          const event = JSON.parse(raw) as EventEnvelope;
-
-          // hud.caption は自身が publish したものなので再処理しない (再発行ループ防止)
-          if (event.type === "hud.caption") {
-            await subClient.xAck(STREAM_KEY, CONSUMER_GROUP, msg.id);
-            continue;
-          }
-
-          if (event.type === "tts.done") {
-            // G-6: buildHudCaption 内でスキーマ検証済み
-            const caption = buildHudCaption(event);
-            // G-5: publish 成功後に XACK
-            await publishEvent(pubClient, caption);
-            broadcast(caption);
-          }
-
-          if (event.type === "bubble.update") {
-            // Phase 0.5-E: bubble 3 系統分離の後方互換 mapping。
-            // L2 が旧 category ("speech" / "handraise") で publish した場合に、
-            // V2 で新名 ("speech_status" / "raisehand") に正規化してから下流に流す。
-            // これにより L2/V2 deploy 順序が乱れた場合でも HUD 表示崩れを防ぐ
-            // (= bubble.html 側でも同等の mapping を実装、二重防衛)。
-            const normalizedCategory = normalizeBubbleCategory(
-              event.payload.category as string | undefined,
-            );
-            event.payload.category = normalizedCategory;
-
-            // IR-1: 開発者 HUD 向け hud.caption を生成・publish
-            const caption = buildHudCaptionFromBubble(event);
-            await publishEvent(pubClient, caption);
-            broadcast(caption);
-            // IR-2: OBS 吹き出し向けに生の bubble.update を SSE 転送
-            broadcast(event);
-          }
-
-          // Phase 0.5-B-α (L2 側で発行): キャラクター内部状態
-          // (Ready/Thinking/ToolCalling/Raisehand/Talking) を /status dashboard に
-          // SSE 転送する。新規 hud.caption は生成せず、生 event を素通し。
-          // 受信側 (status.html) が payload.character / payload.status / payload.metadata
-          // を解釈してカードを更新する。未対応 type は ACK のみで影響なし (後方互換)。
-          if (event.type === "character.status.update") {
-            broadcast(event);
-          }
-
-          await subClient.xAck(STREAM_KEY, CONSUMER_GROUP, msg.id);
-        } catch (err) {
-          console.error("[v2] メッセージ処理エラー:", msg.id, err);
-          // ACK して同メッセージで無限ループしない
-          await subClient.xAck(STREAM_KEY, CONSUMER_GROUP, msg.id);
-        }
+/**
+ * Consumer ループ。Redis の切断、タイムアウト、group の消失 (NOGROUP) では終わらず、待ってから group の作成と
+ * 未 ack の引き取りからやり直す。想定外の例外では抜ける (呼び出し側が /health を consumer: stopped にする)。
+ *
+ * テストが自分のストリームと consumer 名で流せるよう export している (bus.integration.test.ts)。
+ *
+ * @param subClient 読み取りと ack に使うクライアント
+ * @param pubClient hud.caption の publish に使うクライアント
+ * @param options 読むストリームなど。省略時は環境変数の設定
+ */
+export async function startConsumeLoop(
+  subClient: RedisClient,
+  pubClient: RedisClient,
+  options: ConsumerOptions = defaultConsumerOptions(),
+): Promise<void> {
+  while (!options.signal?.aborted) {
+    try {
+      await redisCall(() => ensureConsumerGroup(subClient, options.streamKey, options.group));
+      await claimOrphans(subClient, options);
+      while (!options.signal?.aborted) {
+        await readAndProcess(subClient, pubClient, options);
       }
+    } catch (err) {
+      if (!(err instanceof RedisCallError)) throw err;
+      if (options.signal?.aborted) return;
+      console.error(
+        `[v2] Redis の読み書きに失敗しました (${options.retryDelayMs} ms 待って、group の作成からやり直します):`,
+        err.message,
+      );
+      await sleep(options.retryDelayMs);
     }
   }
+}
+
+// ── /health ──────────────────────────────────────────────────────
+
+// WHY: /health から接続の生死を読むため、startRedis() のローカルではなくモジュール変数に置く。
+//      REDIS_URL が空のときと、startRedis() を呼ばないテストの中では null のまま。
+let subClient: RedisClient | null = null;
+let pubClient: RedisClient | null = null;
+
+// startConsumeLoop は例外でしか抜けないので、開始時に立てて例外で下ろせば実際の生死と一致する。
+let consumerRunning = false;
+
+// 読み取りが止まったとみなすまでの時間。
+// WHY: Redis が接続を保ったまま答えなくなると (docker pause など)、xReadGroup は待ち続け、isReady も
+//      ループの生存も変わらない。字幕が止まっていても ok と答えないよう、最後に返った時刻を見る。
+//      BLOCK は 2 秒なので、健全なら 10 秒も空かない。
+const READ_STALE_AFTER_MS = 10_000;
+
+// 最後に xReadGroup が返った時刻 (Consumer の開始時も含む)。壁時計の修正に左右されないよう
+// performance.now() で持つ。Consumer を始めるまでは null。
+let lastReadAt: number | null = null;
+
+/** /health の判定に使う材料。 */
+export interface HealthInputs {
+  /** REDIS_URL が空でないか。空は Consumer を動かさない設定で、異常ではない。 */
+  redisEnabled: boolean;
+  /** 読んでいるストリームの名前。判定には使わず、そのまま本文に載せる。 */
+  stream: string;
+  /** 購読側の接続がコマンドを受けられる状態か (接続待ちと再接続中は false)。 */
+  subReady: boolean;
+  /** 発行側の接続がコマンドを受けられる状態か (接続待ちと再接続中は false)。 */
+  pubReady: boolean;
+  /** Consumer ループが動いているか。 */
+  consumerRunning: boolean;
+  /** 最後に xReadGroup が返ってからの経過ミリ秒。Consumer を始める前は null。 */
+  readAgeMs: number | null;
+  /** 開いている WebSocket クライアントの数。判定には使わず、そのまま本文に載せる。 */
+  wsClients: WsClientCounts;
+}
+
+/** /health の JSON 本文。 */
+export type HealthBody =
+  | { status: "disabled" | "ok"; stream: string; ws_clients: WsClientCounts }
+  | {
+      status: "degraded";
+      stream: string;
+      redis: { sub: boolean; pub: boolean };
+      consumer: "running" | "stale" | "stopped";
+      ws_clients: WsClientCounts;
+    };
+
+/**
+ * /health の HTTP ステータスと本文を材料から決める。
+ *
+ * WHY: 判定を副作用のない関数に分け、実 Redis がなくても全分岐をテストで通せるようにしている。
+ *      本文にストリーム名を入れるのは、dev と prod でポートが同じこの HUD を起動の点検が見分けるため。
+ *      dev の V2 を残したまま prod を起動すると、200 だけでは「起動完了」に見え、本番の字幕が出ない。
+ *      ストリーム名は秘匿値ではない。
+ *
+ * @param inputs 判定の材料
+ * @returns 字幕を届けられる状態 (または Redis を使わない設定) なら 200、それ以外は 503。
+ *   起動の点検は listen しているだけのサーバを成功と誤認しないよう、この HTTP ステータスで判定する。
+ */
+export function evaluateHealth(inputs: HealthInputs): { httpStatus: 200 | 503; body: HealthBody } {
+  if (!inputs.redisEnabled) {
+    return {
+      httpStatus: 200,
+      body: { status: "disabled", stream: inputs.stream, ws_clients: inputs.wsClients },
+    };
+  }
+  const consumer = !inputs.consumerRunning
+    ? "stopped"
+    : inputs.readAgeMs !== null && inputs.readAgeMs <= READ_STALE_AFTER_MS
+      ? "running"
+      : "stale";
+  if (inputs.subReady && inputs.pubReady && consumer === "running") {
+    return {
+      httpStatus: 200,
+      body: { status: "ok", stream: inputs.stream, ws_clients: inputs.wsClients },
+    };
+  }
+  return {
+    httpStatus: 503,
+    body: {
+      status: "degraded",
+      stream: inputs.stream,
+      redis: { sub: inputs.subReady, pub: inputs.pubReady },
+      consumer,
+      ws_clients: inputs.wsClients,
+    },
+  };
 }
 
 // ── HTTP サーバ ──────────────────────────────────────────────────
@@ -236,6 +641,24 @@ export const server = createServer((req, res) => {
     return;
   }
 
+  if (req.url === "/health") {
+    const { httpStatus, body } = evaluateHealth({
+      redisEnabled: Boolean(REDIS_URL),
+      stream: STREAM_KEY,
+      subReady: subClient?.isReady ?? false,
+      pubReady: pubClient?.isReady ?? false,
+      consumerRunning,
+      readAgeMs: lastReadAt === null ? null : performance.now() - lastReadAt,
+      wsClients: countWsClients(),
+    });
+    res.writeHead(httpStatus, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+    });
+    res.end(JSON.stringify(body));
+    return;
+  }
+
   res.writeHead(404);
   res.end("Not Found");
 });
@@ -254,32 +677,125 @@ server.on("upgrade", (req, socket, head) => {
 
 // ── 起動 ─────────────────────────────────────────────────────────
 
-async function main(): Promise<void> {
-  // WHY: HUD は認証なしなので、既定は同じ機械からだけ見える loopback にする。OBS を別の PC で
-  //      動かすときだけ .env で V2_HUD_HOST=0.0.0.0 を指定し、Firewall で受信元を絞る。
-  const HOST = process.env.V2_HUD_HOST ?? "127.0.0.1";
-  server.listen(PORT, HOST, () => {
-    console.log(`[v2] HUD サーバ起動: http://${HOST}:${PORT}`);
-  });
+/**
+ * V2_HUD_HOST の値から、実際に待ち受けるアドレスを決める。
+ *
+ * WHY: HUD は認証なしなので、既定は同じ機械からだけ見える loopback にする。OBS を別の PC で
+ *      動かすときだけ .env で V2_HUD_HOST=0.0.0.0 を指定し、Firewall で受信元を絞る。
+ *      空は未指定と同じに扱う。空のまま listen へ渡すと Node は全 NIC で待ち受けるので、値を消した
+ *      だけで HUD が LAN へ出てしまう。
+ *      localhost は 127.0.0.1 へ読み替える。Node は ::1 へ解決することがあり、そうなると 127.0.0.1 を
+ *      見る起動の点検から、動いている V2 が止まって見える。
+ *
+ * @param raw V2_HUD_HOST の値 (未設定は undefined)
+ * @returns listen へ渡すアドレス
+ */
+export function resolveHudHost(raw: string | undefined): string {
+  const host = raw?.trim();
+  if (!host || host.toLowerCase() === "localhost") return "127.0.0.1";
+  return host;
+}
 
-  if (!REDIS_URL) {
-    console.warn("[v2] REDIS_URL が未設定のため Redis Consumer を無効化します");
-    return;
+/**
+ * V2_HUD_PORT の値から、待ち受けるポートを決める。
+ *
+ * WHY: 空は未指定と同じに扱う。起動の点検は空の値を既定のポートと読むので、そのまま parseInt へ渡して NaN に
+ *      すると、点検は通るのに listen だけが落ち、原因が V2 の窓にしか出ない。
+ *      読めない値は既定へ戻さない。戻すと設定とは別のポートで黙って動くので、NaN のまま listen で止める。
+ *
+ * @param raw V2_HUD_PORT の値 (未設定は undefined)
+ * @returns listen へ渡すポート番号。数として読めない値は NaN
+ */
+export function resolveHudPort(raw: string | undefined): number {
+  return parseInt(raw?.trim() || "3200", 10);
+}
+
+// 読めない REDIS_URL の代わりに画面へ出す文字列。
+const UNREADABLE_REDIS_URL = "(Redis の URL として読めない値)";
+
+/**
+ * Redis の接続先を、画面へ出せる形にする。スキームとホストとポートだけを残す。
+ *
+ * WHY: 起動の出力は貼られることがあるので、秘匿値を出さない。パスワードの部分だけを伏せないのは、
+ *      URL の書き方を間違えるとパスワードの一部がパスやクエリへ入ることがあるため。
+ *
+ * @param raw REDIS_URL の値
+ * @returns `redis://host:port` の形。Redis の URL として読めなければ、値を含まない固定の文字列
+ */
+export function redactRedisUrl(raw: string): string {
+  try {
+    const { protocol, host } = new URL(raw);
+    // createClient が受け付けるスキームだけを出す。パスワードを `<値>:...` と書き間違えたときに、
+    // その値をスキームとして画面へ出さないため。ホストの省略は createClient が受け付けるので通す。
+    if (protocol === "redis:" || protocol === "rediss:") return `${protocol}//${host}`;
+  } catch {
+    // 読めない値はそのまま出さず、下の固定の文字列へ落ちる。
+  }
+  return UNREADABLE_REDIS_URL;
+}
+
+/**
+ * Redis へ接続し、Consumer ループを始める。
+ *
+ * WHY: main() から分けて export しているのは、redis だけを偽物にしたテストで接続から /health までの
+ *      配線を通すため (server.wiring.test.ts)。判定の関数だけのテストでは、ここを壊しても赤くならない。
+ *
+ * Consumer ループは Redis の失敗では止まらず、待ってからやり直す。想定外の例外で止まったときも、プロセスは
+ * 終了せず /health を 503 (consumer: stopped) にする。
+ *
+ * @throws REDIS_URL を Redis の URL として読めないとき
+ */
+export async function startRedis(): Promise<void> {
+  // WHY: 読めない URL を createClient へ渡すと、Node の TypeError の input に値がそのまま入り、
+  //      main() の「起動失敗」のログにパスワードごと出る。
+  if (redactRedisUrl(REDIS_URL) === UNREADABLE_REDIS_URL) {
+    throw new Error("REDIS_URL を Redis の URL として読めません");
   }
 
-  const subClient = createClient({ url: REDIS_URL });
-  const pubClient = createClient({ url: REDIS_URL });
+  // WHY: 接続の完了を待つ前にモジュール変数へ入れる。Redis が落ちていると connect() は再試行を
+  //      続けて戻らないので、その間も /health が「未接続」を答えられるようにする。
+  subClient = createBusClient(REDIS_URL);
+  pubClient = createBusClient(REDIS_URL);
 
   subClient.on("error", (err) => console.error("[v2] Redis sub エラー:", err));
   pubClient.on("error", (err) => console.error("[v2] Redis pub エラー:", err));
 
   await subClient.connect();
   await pubClient.connect();
-  console.log("[v2] Redis 接続完了:", REDIS_URL);
+  console.log("[v2] Redis 接続完了:", redactRedisUrl(REDIS_URL));
 
-  startConsumeLoop(subClient, pubClient).catch((err) => {
-    console.error("[v2] Consumer ループ異常終了:", err);
-    process.exit(1);
+  consumerRunning = true;
+  lastReadAt = performance.now();
+  // WHY: process.exit しない。プロセスごと落とすと、窓に原因が残るだけで HUD も /health も消え、Redis が戻っても
+  //      誰も起こし直さない。止まったことは /health の consumer: stopped と、下のログで分かる。
+  startConsumeLoop(subClient, pubClient).then(
+    () => {
+      consumerRunning = false;
+    },
+    (err: unknown) => {
+      consumerRunning = false;
+      console.error("[v2] Consumer ループが想定外の例外で止まりました (/health は consumer: stopped):", err);
+    },
+  );
+}
+
+async function main(): Promise<void> {
+  const HOST = resolveHudHost(process.env.V2_HUD_HOST);
+  server.listen(PORT, HOST, () => {
+    console.log(`[v2] HUD サーバ起動: http://${HOST}:${PORT}`);
+  });
+  // unref: このタイマーだけが残ってプロセスの終了を止めないようにする。
+  setInterval(sweepWsClients, WS_HEARTBEAT_MS).unref();
+
+  if (!REDIS_URL) {
+    console.warn("[v2] REDIS_URL が未設定のため Redis Consumer を無効化します");
+    return;
+  }
+
+  // WHY: Redis を始められなくても待ち受けは続ける。/health が 503 で理由を返し、起動の点検が赤で知らせる。
+  //      ここでプロセスを落とすと、点検には「接続できません」としか見えない。
+  startRedis().catch((err: unknown) => {
+    console.error("[v2] Redis を始められません (/health は 503 のまま):", err instanceof Error ? err.message : err);
   });
 }
 

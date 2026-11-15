@@ -4,7 +4,7 @@
  * AIBYSS_SCHEMA_PATH 環境変数、または隣の aibyss-workspace を自動探索する。
  */
 
-import Ajv from "ajv";
+import Ajv, { type AnySchema } from "ajv";
 import addFormats from "ajv-formats";
 import { readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
@@ -38,7 +38,8 @@ const ajv = new Ajv({ allErrors: true });
 addFormats(ajv);
 
 const schemaPath = findSchemaPath();
-const schema: unknown = JSON.parse(readFileSync(schemaPath, "utf-8"));
+// WHY: ajv.compile は AnySchema を要求する。unknown のままでは渡せないので型を付ける（検証は compile が行う）
+const schema: AnySchema = JSON.parse(readFileSync(schemaPath, "utf-8"));
 const validate = ajv.compile(schema);
 
 export function validateEvent(event: unknown): void {

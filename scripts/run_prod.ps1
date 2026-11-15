@@ -1,3 +1,4 @@
+#Requires -Version 7.5
 # ──────────────────────────────────────────────────────────────
 # Nautilus V2 — prod プロファイル起動スクリプト
 # ──────────────────────────────────────────────────────────────
@@ -6,9 +7,16 @@
 #
 # 【env 読み込み】
 #   .env (本番設定: REDIS_STREAM_KEY=aibyss:events 等)
-#   → プロセス環境変数 > .env の優先度
+#   → .env > プロセス環境変数 の優先度 (シェルに残った値はファイルで上書きされる)
+#
+# 【起動前の検査】
+#   REDIS_STREAM_KEY の最終値が dev の 'aibyss:events-dev'、空、空白だけのどれかなら、起動せず exit 1 で止まる。
+#   未設定は V2 の既定の 'aibyss:events' へ向くので通す。
 #
 # 前提:
+#   - PowerShell 7.5 以上 (pwsh)。REDIS_STREAM_KEY= の検査には空の値の環境変数が要る (7.4 以前は空の値を入れると
+#     環境変数ごと消え、未設定に見えて検査を通る)。5.1 ではこのファイルが読めず文字化けした構文エラーになるので、
+#     先頭の #Requires で原因を伝えて止める
 #   - Redis が起動中 (aibyss-workspace で docker compose up -d redis)
 #   - .env が存在する (cp .env.example .env)
 #   - .env で REDIS_STREAM_KEY=aibyss:events になっていること
@@ -30,8 +38,8 @@ function Import-DotEnvFile {
         [string]$Path,
         [switch]$Override
     )
-    if (-not (Test-Path $Path)) { return }
-    foreach ($rawLine in Get-Content $Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    foreach ($rawLine in Get-Content -LiteralPath $Path) {
         $line = $rawLine.Trim()
         if (-not $line -or $line.StartsWith("#")) { continue }
         if ($line.StartsWith("export ")) {
@@ -76,11 +84,13 @@ function Import-DotEnvFile {
     }
 }
 
+# WHY: パスは -LiteralPath で渡す。既定では [ ] をワイルドカードと読むので、clone 先のパスに [ ] があると
+#      Set-Location が失敗し、Test-Path はファイルがあっても false を返す。
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-Set-Location $RepoRoot
+Set-Location -LiteralPath $RepoRoot
 
 $EnvFile = Join-Path $RepoRoot ".env"
-if (-not (Test-Path $EnvFile)) {
+if (-not (Test-Path -LiteralPath $EnvFile)) {
     Write-Error ".env が見つかりません。先に 'cp .env.example .env' を実行してください。"
     exit 1
 }
@@ -101,6 +111,13 @@ if ($env:REDIS_STREAM_KEY -eq "aibyss:events-dev") {
     Write-Warning "REDIS_STREAM_KEY が dev ストリーム 'aibyss:events-dev' を指しています。"
     Write-Warning "prod モードでは 'aibyss:events' が期待値です。.env を編集してください。"
     Write-Error ".env を本番設定に修正してください。"
+    exit 1
+}
+# WHY: 未設定は V2 の既定の aibyss:events へ向くので、prod では正しい。空の値は既定へ戻らず空の名前の
+#      ストリームを読むので、本番の字幕が 1 つも出ない。
+if ($null -ne $env:REDIS_STREAM_KEY -and [string]::IsNullOrWhiteSpace($env:REDIS_STREAM_KEY)) {
+    Write-Warning "REDIS_STREAM_KEY が空です。V2 は空の名前のストリームを読むので、本番の字幕が出ません。"
+    Write-Warning ".env の行を消すか、'aibyss:events' を指定してください。"
     exit 1
 }
 

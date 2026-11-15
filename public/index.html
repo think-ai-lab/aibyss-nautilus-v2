@@ -99,25 +99,35 @@
     function addLogEntry(event) {
       const el = document.createElement("div");
       el.className = "log-entry";
-      const text = (event.payload?.text ?? "").slice(0, 40);
-      el.innerHTML =
-        `<span class="log-type">${event.type}</span> `
-        + `<span class="log-text">${text}</span>`;
+
+      // WHY: 本文は LLM の応答や配信の発話に由来するので、タグに見える文字列が混ざりうる。
+      //      HTML として解釈させず、書かれたとおりの文字列として表示する。
+      const typeEl = document.createElement("span");
+      typeEl.className = "log-type";
+      typeEl.textContent = event.type;
+      const textEl = document.createElement("span");
+      textEl.className = "log-text";
+      textEl.textContent = (event.payload?.text ?? "").slice(0, 40);
+      el.append(typeEl, " ", textEl);
+
       logEntriesEl.prepend(el);
       while (logEntriesEl.children.length > MAX_LOG) {
         logEntriesEl.lastChild.remove();
       }
     }
 
+    // WHY: 配信は /ws だけで行うので、bubble.html / status.html と同じ経路に揃える。
+    //      宛先は開いたページの host から作るので、別の PC から開いても同じ HTML で繋がる。
     function connect() {
-      const es = new EventSource("/sse");
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const ws = new WebSocket(`${proto}//${location.host}/ws`);
 
-      es.onopen = () => {
+      ws.onopen = () => {
         statusEl.textContent = "● 接続済み";
         statusEl.className = "connected";
       };
 
-      es.onmessage = (e) => {
+      ws.onmessage = (e) => {
         try {
           const event = JSON.parse(e.data);
           if (event.type === "hud.caption") {
@@ -132,11 +142,16 @@
         }
       };
 
-      es.onerror = () => {
+      // 再接続は onclose だけに置く。error の後には必ず close が来るので、
+      // onerror でも予約すると接続が二重になる。
+      ws.onclose = () => {
         statusEl.textContent = "● 切断 (再接続中...)";
         statusEl.className = "disconnected";
-        es.close();
         setTimeout(connect, 3000);
+      };
+
+      ws.onerror = (e) => {
+        console.warn("[hud] ws error:", e);
       };
     }
 
