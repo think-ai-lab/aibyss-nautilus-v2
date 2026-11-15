@@ -13,7 +13,6 @@ import "dotenv/config";
 import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
-import { createClient } from "redis";
 import { WebSocketServer, WebSocket as WSClient } from "ws";
 import {
   buildHudCaption,
@@ -21,7 +20,7 @@ import {
   normalizeBubbleCategory,
   type EventEnvelope,
 } from "./events.js";
-import { ensureConsumerGroup, publishEvent, type RedisClient } from "./bus.js";
+import { createBusClient, ensureConsumerGroup, publishEvent, type RedisClient } from "./bus.js";
 
 // WHY: Windows の localhost は ::1 を先に試すので、IPv4 だけで待ち受ける Redis だと接続ごとに
 //      約 2 秒失う。loopback の IPv4 を直接指す。
@@ -282,7 +281,7 @@ async function redisCall<T>(call: () => Promise<T>): Promise<T> {
 /**
  * XREADGROUP の 1 件。
  *
- * PEL に残ったままストリームから消された entry について: node-redis v4 は、その返り ([id, nil]) を変換できず、
+ * PEL に残ったままストリームから消された entry について: node-redis は (v4 も v6.3 も)、その返り ([id, nil]) を変換できず、
  * XREADGROUP の呼び出しごと TypeError で失敗する (Consumer ループは Redis の失敗としてやり直し続け、/health は stale)。
  * 今は L2 が MAXLEN を付けず、XDEL もしないので起きない。MAXLEN を入れるときに対処する。
  * message の null は、それを変換できる版のための備え。
@@ -755,8 +754,8 @@ export async function startRedis(): Promise<void> {
 
   // WHY: 接続の完了を待つ前にモジュール変数へ入れる。Redis が落ちていると connect() は再試行を
   //      続けて戻らないので、その間も /health が「未接続」を答えられるようにする。
-  subClient = createClient({ url: REDIS_URL });
-  pubClient = createClient({ url: REDIS_URL });
+  subClient = createBusClient(REDIS_URL);
+  pubClient = createBusClient(REDIS_URL);
 
   subClient.on("error", (err) => console.error("[v2] Redis sub エラー:", err));
   pubClient.on("error", (err) => console.error("[v2] Redis pub エラー:", err));

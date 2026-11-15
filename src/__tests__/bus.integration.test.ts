@@ -18,10 +18,14 @@
 
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
-import { createClient } from "redis";
+import type { RedisClientOptions } from "redis";
+import { createBusClient, type RedisClient } from "../bus.js";
 import { startConsumeLoop, type ConsumerOptions } from "../server.js";
 
-type Client = ReturnType<typeof createClient>;
+type Client = RedisClient;
+
+/** createBusClient へ渡す、url と commandOptions 以外の設定。 */
+type ClientOptions = Omit<RedisClientOptions, "url" | "commandOptions">;
 
 const REDIS_TEST_URL = process.env.REDIS_TEST_URL ?? "";
 const REQUIRED = process.env.AIBYSS_REQUIRE_REDIS_TEST === "1";
@@ -42,13 +46,26 @@ interface Running {
 const running: Running[] = [];
 const extraClients: Client[] = [];
 
-/** redis-test へつないだクライアントを作る。後片付けの対象に入れる。 */
-async function newClient(): Promise<Client> {
-  const client = createClient({ url: REDIS_TEST_URL });
+/**
+ * redis-test へつないだクライアントを作る。
+ *
+ * V2 本体と同じ設定 (createBusClient) で作る。再接続の間隔を変えたいときだけ options を渡す。
+ */
+async function newClient(options: ClientOptions = {}): Promise<Client> {
+  const client = createBusClient(REDIS_TEST_URL, options);
   // WHY: リスナがないと、CLIENT KILL の後の再接続の error でテストのプロセスごと落ちる。
   client.on("error", () => {});
   await client.connect();
   return client;
+}
+
+/** クライアントを閉じる (deprecated の disconnect の代わり)。すでに閉じているときの例外は無視する。 */
+function destroyQuietly(client: Client): void {
+  try {
+    client.destroy();
+  } catch {
+    // 閉じ済み
+  }
 }
 
 /** テストごとのストリームと group の名前。 */
@@ -60,9 +77,10 @@ function testNames(): Pick<ConsumerOptions, "streamKey" | "group" | "consumerNam
 async function startLoop(
   names: Pick<ConsumerOptions, "streamKey" | "group" | "consumerName">,
   overrides: Partial<ConsumerOptions> = {},
+  clientOptions: ClientOptions = {},
 ): Promise<Running> {
-  const sub = await newClient();
-  const pub = await newClient();
+  const sub = await newClient(clientOptions);
+  const pub = await newClient(clientOptions);
   const abort = new AbortController();
   const options: ConsumerOptions = { ...names, staleEventSec: 60, retryDelayMs: 50, signal: abort.signal, ...overrides };
   const loop = startConsumeLoop(sub, pub, options);
@@ -92,7 +110,8 @@ async function xadd(admin: Client, streamKey: string, event: Record<string, unkn
 
 /** ストリームにある hud.caption を、古い順に返す。 */
 async function captions(admin: Client, streamKey: string): Promise<Array<Record<string, unknown>>> {
-  const entries = await admin.xRange(streamKey, "-", "+");
+  // WHY: node-redis 6 の型は xRange の戻りに null を含める。空のストリームは [] で返る。
+  const entries = (await admin.xRange(streamKey, "-", "+")) ?? [];
   return entries
     .map((entry) => JSON.parse(entry.message["event"]) as Record<string, unknown>)
     .filter((event) => event["type"] === "hud.caption");
@@ -133,7 +152,8 @@ describeIntegration("Consumer ループ (実の Redis: redis-test)", () => {
   afterEach(async () => {
     for (const entry of running.splice(0)) {
       entry.abort.abort();
-      await Promise.allSettled([entry.sub.disconnect(), entry.pub.disconnect()]);
+      destroyQuietly(entry.sub);
+      destroyQuietly(entry.pub);
       await entry.loop.catch(() => {});
     }
     vi.restoreAllMocks();
@@ -141,7 +161,7 @@ describeIntegration("Consumer ループ (実の Redis: redis-test)", () => {
 
   afterAll(async () => {
     for (const client of extraClients.splice(0)) {
-      await client.disconnect().catch(() => {});
+      destroyQuietly(client);
     }
   });
 
@@ -176,6 +196,58 @@ describeIntegration("Consumer ループ (実の Redis: redis-test)", () => {
     await vi.waitFor(async () => expect(await captions(admin, names.streamKey)).toHaveLength(2), WAIT);
     expect(exit).not.toHaveBeenCalled();
   });
+
+  it("publish 側の切断が 5 秒より長く続いても、処理した event の字幕を捨てず、つなぎ直した後に 1 件出す", async () => {
+    // WHY: node-redis 6 は命令に既定で 5 秒のタイムアウトを付ける。切断中の命令はオフラインキューで待つので、
+    //      切断が 5 秒を超えるとキューの中で TimeoutError になる。V2 は commandOptions.timeout = 0 にして、
+    //      つなぎ直すまで待たせる (失敗として数えず、やり直しのログも積まない)。
+    // 作り方: CLIENT KILL で pub だけを切り、maxclients を 1 にして再接続を断る。つなぎ直しが始まる前に戻す。
+    //      (node-redis は読めていた接続が切れると、1 回目をすぐにつなぎ直す。成功すると 5 秒の切断にならないため)
+    const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const names = testNames();
+    // つなぎ直しに失敗した後の待ち。既定のタイムアウト (5 秒) より長くする
+    const RECONNECT_AFTER_MS = 6500;
+    const loop = await startLoop(names, {}, { socket: { reconnectStrategy: () => RECONNECT_AFTER_MS } });
+    await waitForGroup(admin, names.streamKey, names.group);
+    await xadd(admin, names.streamKey, ttsDone("切る前"));
+    await vi.waitFor(async () => expect(await captions(admin, names.streamKey)).toHaveLength(1), WAIT);
+
+    const pubId = await loop.pub.sendCommand(["CLIENT", "ID"]);
+    const originalMaxClients = String((await admin.configGet("maxclients"))["maxclients"]);
+    try {
+      await admin.configSet("maxclients", "1");
+      expect(Number(await admin.sendCommand(["CLIENT", "KILL", "ID", String(pubId)]))).toBe(1);
+      const killedAt = Date.now();
+
+      // pub が切れている間に届いた event。sub は読めるので、字幕を作って publish を試みる
+      const during = ttsDone("切れている間に届いた字幕");
+      await xadd(admin, names.streamKey, during);
+
+      // 5 秒を過ぎても、字幕はまだ出ない (publish がキューで待っている)
+      await new Promise((resolve) => setTimeout(resolve, 5500));
+      expect(await captions(admin, names.streamKey)).toHaveLength(1);
+      // つなぎ直しの 1 回目 (6.5 秒後) の前に戻す
+      await admin.configSet("maxclients", originalMaxClients);
+
+      await vi.waitFor(async () => expect(await captions(admin, names.streamKey)).toHaveLength(2), {
+        timeout: 15_000,
+        interval: 100,
+      });
+      expect(Date.now() - killedAt).toBeGreaterThan(5000);
+      expect((await captions(admin, names.streamKey))[1]["links"]).toEqual([during["event_id"]]);
+      await vi.waitFor(async () => expect(await pendingCount(admin, names.streamKey, names.group)).toBe(0), WAIT);
+      // つなぎ直した後にもう少し待っても、字幕は重ならない (2 件のまま)
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(await captions(admin, names.streamKey)).toHaveLength(2);
+    } finally {
+      await admin.configSet("maxclients", originalMaxClients);
+    }
+    expect(exit).not.toHaveBeenCalled();
+    // Consumer ループは Redis の失敗のログを 1 件も出さない (5 秒のタイムアウトで失敗にならなかった)
+    const failures = errors.mock.calls.filter((call) => String(call[0]).includes("Redis の読み書きに失敗しました"));
+    expect(failures).toHaveLength(0);
+  }, 40_000);
 
   it("group が消えても (NOGROUP) 作り直して読み続ける", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
