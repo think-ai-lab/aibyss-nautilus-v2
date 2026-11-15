@@ -79,7 +79,9 @@ export interface TtsDonePayload {
  * G-6: publish 前に Event Envelope スキーマ検証を通す。
  */
 export function buildHudCaption(ttsDone: EventEnvelope): EventEnvelope {
-  const payload = ttsDone.payload as TtsDonePayload;
+  // WHY: payload は Record<string, unknown> で、TtsDonePayload とは型が重ならない。
+  // 形は envelope の type で保証される前提なので、unknown を経由して読み替える（実行時の挙動は変わらない）。
+  const payload = ttsDone.payload as unknown as TtsDonePayload;
   const event: EventEnvelope = {
     ver: "0.1",
     event_id: randomUUID(),
@@ -119,7 +121,8 @@ const BUBBLE_DISPLAY_MS: Record<string, number> = {
  * G-6: publish 前に Event Envelope スキーマ検証を通す。
  */
 export function buildHudCaptionFromBubble(bubble: EventEnvelope): EventEnvelope {
-  const payload = bubble.payload as BubbleUpdatePayload;
+  // WHY: buildHudCaption と同じ理由で、unknown を経由して読み替える。
+  const payload = bubble.payload as unknown as BubbleUpdatePayload;
   const step = payload.step ?? "unknown";
   const event: EventEnvelope = {
     ver: "0.1",
