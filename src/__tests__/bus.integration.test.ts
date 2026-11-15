@@ -18,6 +18,7 @@
 
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
+import net from "node:net";
 import type { RedisClientOptions } from "redis";
 import { createBusClient, type RedisClient } from "../bus.js";
 import { startConsumeLoop, type ConsumerOptions } from "../server.js";
@@ -51,8 +52,8 @@ const extraClients: Client[] = [];
  *
  * V2 本体と同じ設定 (createBusClient) で作る。再接続の間隔を変えたいときだけ options を渡す。
  */
-async function newClient(options: ClientOptions = {}): Promise<Client> {
-  const client = createBusClient(REDIS_TEST_URL, options);
+async function newClient(options: ClientOptions = {}, url: string = REDIS_TEST_URL): Promise<Client> {
+  const client = createBusClient(url, options);
   // WHY: リスナがないと、CLIENT KILL の後の再接続の error でテストのプロセスごと落ちる。
   client.on("error", () => {});
   await client.connect();
@@ -68,6 +69,49 @@ function destroyQuietly(client: Client): void {
   }
 }
 
+/**
+ * redis-test の前に置く TCP 中継。
+ *
+ * stop() で中継をやめると、つながっている接続は切れ、つなぎ直しは ECONNREFUSED になる (Redis が落ちたときと同じ)。
+ * resume() で同じポートに戻す。
+ * WHY: CLIENT KILL だけでは、node-redis が切れた直後に 1 回目をすぐつなぎ直すので、5 秒より長い切断にならない。
+ *      maxclients で断る方法は、断りの返事がオフラインキューの命令の返事と取り違えられて、本物の障害と違う失敗になる。
+ */
+async function startRelay(targetPort: number): Promise<{ url: string; stop: () => Promise<void>; resume: () => Promise<void> }> {
+  const sockets = new Set<net.Socket>();
+  const makeServer = (): net.Server =>
+    net.createServer((client) => {
+      const upstream = net.connect(targetPort, "127.0.0.1");
+      sockets.add(client);
+      sockets.add(upstream);
+      const close = (): void => {
+        client.destroy();
+        upstream.destroy();
+        sockets.delete(client);
+        sockets.delete(upstream);
+      };
+      client.on("error", close).on("close", close);
+      upstream.on("error", close).on("close", close);
+      client.pipe(upstream);
+      upstream.pipe(client);
+    });
+  let server = makeServer();
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as net.AddressInfo).port;
+  return {
+    url: `redis://127.0.0.1:${port}/0`,
+    stop: async () => {
+      for (const socket of sockets) socket.destroy();
+      sockets.clear();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+    resume: async () => {
+      server = makeServer();
+      await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
+    },
+  };
+}
+
 /** テストごとのストリームと group の名前。 */
 function testNames(): Pick<ConsumerOptions, "streamKey" | "group" | "consumerName"> {
   return { streamKey: `it:v2:${randomUUID().slice(0, 12)}`, group: "cg-v2-it", consumerName: "v2-it" };
@@ -78,9 +122,10 @@ async function startLoop(
   names: Pick<ConsumerOptions, "streamKey" | "group" | "consumerName">,
   overrides: Partial<ConsumerOptions> = {},
   clientOptions: ClientOptions = {},
+  pubUrl: string = REDIS_TEST_URL,
 ): Promise<Running> {
   const sub = await newClient(clientOptions);
-  const pub = await newClient(clientOptions);
+  const pub = await newClient(clientOptions, pubUrl);
   const abort = new AbortController();
   const options: ConsumerOptions = { ...names, staleEventSec: 60, retryDelayMs: 50, signal: abort.signal, ...overrides };
   const loop = startConsumeLoop(sub, pub, options);
@@ -188,6 +233,10 @@ describeIntegration("Consumer ループ (実の Redis: redis-test)", () => {
     await waitForGroup(admin, names.streamKey, names.group);
     await xadd(admin, names.streamKey, ttsDone("切る前"));
     await vi.waitFor(async () => expect(await captions(admin, names.streamKey)).toHaveLength(1), WAIT);
+    // WHY: 字幕を publish した後、ack する前に切ると、つなぎ直した後に同じ event をもう一度処理して字幕が 2 件になる
+    //      (publish してから ack する at-least-once の設計どおり。G-5)。このテストは切断からの復帰だけを見たいので、
+    //      ack まで済んでから切る。
+    await vi.waitFor(async () => expect(await pendingCount(admin, names.streamKey, names.group)).toBe(0), WAIT);
 
     const killed = await admin.sendCommand(["CLIENT", "KILL", "TYPE", "normal", "SKIPME", "yes"]);
     expect(Number(killed)).toBeGreaterThanOrEqual(1);
@@ -201,24 +250,24 @@ describeIntegration("Consumer ループ (実の Redis: redis-test)", () => {
     // WHY: node-redis 6 は命令に既定で 5 秒のタイムアウトを付ける。切断中の命令はオフラインキューで待つので、
     //      切断が 5 秒を超えるとキューの中で TimeoutError になる。V2 は commandOptions.timeout = 0 にして、
     //      つなぎ直すまで待たせる (失敗として数えず、やり直しのログも積まない)。
-    // 作り方: CLIENT KILL で pub だけを切り、maxclients を 1 にして再接続を断る。つなぎ直しが始まる前に戻す。
-    //      (node-redis は読めていた接続が切れると、1 回目をすぐにつなぎ直す。成功すると 5 秒の切断にならないため)
+    // 作り方: pub だけを TCP 中継 (startRelay) 越しにつなぎ、中継を止めて 5.5 秒後に戻す。
+    //      中継が止まっている間のつなぎ直しは ECONNREFUSED で失敗し、次のつなぎ直しは 6.5 秒後になる。
     const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     const names = testNames();
+    const relay = await startRelay(Number(REDIS_TEST_PORT));
     // つなぎ直しに失敗した後の待ち。既定のタイムアウト (5 秒) より長くする
     const RECONNECT_AFTER_MS = 6500;
-    const loop = await startLoop(names, {}, { socket: { reconnectStrategy: () => RECONNECT_AFTER_MS } });
-    await waitForGroup(admin, names.streamKey, names.group);
-    await xadd(admin, names.streamKey, ttsDone("切る前"));
-    await vi.waitFor(async () => expect(await captions(admin, names.streamKey)).toHaveLength(1), WAIT);
-
-    const pubId = await loop.pub.sendCommand(["CLIENT", "ID"]);
-    const originalMaxClients = String((await admin.configGet("maxclients"))["maxclients"]);
     try {
-      await admin.configSet("maxclients", "1");
-      expect(Number(await admin.sendCommand(["CLIENT", "KILL", "ID", String(pubId)]))).toBe(1);
-      const killedAt = Date.now();
+      await startLoop(names, {}, { socket: { reconnectStrategy: () => RECONNECT_AFTER_MS } }, relay.url);
+      await waitForGroup(admin, names.streamKey, names.group);
+      await xadd(admin, names.streamKey, ttsDone("切る前"));
+      await vi.waitFor(async () => expect(await captions(admin, names.streamKey)).toHaveLength(1), WAIT);
+      // 1 件目の ack まで済んでから切る (publish と ack の間に切ると、同じ event を処理し直して字幕が重なる)
+      await vi.waitFor(async () => expect(await pendingCount(admin, names.streamKey, names.group)).toBe(0), WAIT);
+
+      await relay.stop();
+      const stoppedAt = Date.now();
 
       // pub が切れている間に届いた event。sub は読めるので、字幕を作って publish を試みる
       const during = ttsDone("切れている間に届いた字幕");
@@ -227,21 +276,21 @@ describeIntegration("Consumer ループ (実の Redis: redis-test)", () => {
       // 5 秒を過ぎても、字幕はまだ出ない (publish がキューで待っている)
       await new Promise((resolve) => setTimeout(resolve, 5500));
       expect(await captions(admin, names.streamKey)).toHaveLength(1);
-      // つなぎ直しの 1 回目 (6.5 秒後) の前に戻す
-      await admin.configSet("maxclients", originalMaxClients);
+      // つなぎ直しの 2 回目 (6.5 秒後) の前に戻す
+      await relay.resume();
 
       await vi.waitFor(async () => expect(await captions(admin, names.streamKey)).toHaveLength(2), {
         timeout: 15_000,
         interval: 100,
       });
-      expect(Date.now() - killedAt).toBeGreaterThan(5000);
+      expect(Date.now() - stoppedAt).toBeGreaterThan(5000);
       expect((await captions(admin, names.streamKey))[1]["links"]).toEqual([during["event_id"]]);
       await vi.waitFor(async () => expect(await pendingCount(admin, names.streamKey, names.group)).toBe(0), WAIT);
       // つなぎ直した後にもう少し待っても、字幕は重ならない (2 件のまま)
       await new Promise((resolve) => setTimeout(resolve, 300));
       expect(await captions(admin, names.streamKey)).toHaveLength(2);
     } finally {
-      await admin.configSet("maxclients", originalMaxClients);
+      await relay.stop().catch(() => {});
     }
     expect(exit).not.toHaveBeenCalled();
     // Consumer ループは Redis の失敗のログを 1 件も出さない (5 秒のタイムアウトで失敗にならなかった)
