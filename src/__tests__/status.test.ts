@@ -6,9 +6,15 @@
  * 用 HTML が必要な要素を持っているか」を保証する軽量 sanity check。
  */
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { DEGRADED_KINDS } from "../events.js";
+
+// events.ts は schema.ts を読み込むが、ここでは検証を使わない。fs アクセスなしで読み込めるようにする。
+vi.mock("../schema.js", () => ({
+  validateEvent: vi.fn(),
+}));
 
 const STATUS_HTML = readFileSync(
   fileURLToPath(new URL("../../public/status.html", import.meta.url)),
@@ -75,5 +81,48 @@ describe("status.html (Phase 0.5-B-α)", () => {
     // ルカ要件 (Talking 時の立ち絵 + 発話全文) を満たす表示ロジック
     expect(STATUS_HTML).toContain("metadata.pose");
     expect(STATUS_HTML).toContain("metadata.text");
+  });
+});
+
+// L2 の失敗の知らせ (system.degraded) を V2 が hud.degraded にまとめて配り、このページだけが赤い帯に描く。
+// 描画の動作は server.routes.test.ts が偽の DOM で確かめる。ここは、ページの文字列として欠けてはいけないものを見張る。
+describe("status.html (劣化の帯)", () => {
+  /** DEGRADED_LABELS の中の kind (キー) を、書かれた順に取り出す。 */
+  function labelKeys(): string[] {
+    const body = /const DEGRADED_LABELS = \{([\s\S]*?)\};/.exec(STATUS_HTML)?.[1];
+    if (body === undefined) throw new Error("status.html に DEGRADED_LABELS が見つからない");
+    return [...body.matchAll(/^\s*([a-z_]+):\s*"[^"]+"/gm)].map((m) => m[1]);
+  }
+
+  it("hud.degraded を受けて、帯を描画する", () => {
+    expect(STATUS_HTML).toContain("hud.degraded");
+    expect(STATUS_HTML).toContain("function renderDegraded");
+    expect(STATUS_HTML).toContain('id="degraded-band"');
+  });
+
+  it("帯は最初は隠れていて、display: flex に負けずに隠せる", () => {
+    // 失敗がなければ何も出さない。hidden 属性は author の display: flex に負けるので、CSS でも隠す。
+    expect(STATUS_HTML).toMatch(/id="degraded-band"[^>]*\bhidden\b/);
+    expect(STATUS_HTML).toMatch(/#degraded-band\[hidden\]\s*\{\s*display:\s*none;\s*\}/);
+  });
+
+  it("kind ごとの日本語の名前が、許可リストの 10 種と過不足なく同じ", () => {
+    // V2 が通す kind (events.ts の DEGRADED_KINDS) と、ページの名前の一覧がずれると、
+    // 通っているのに名前のない kind (または、来ない名前) ができる。
+    expect(labelKeys().sort()).toEqual([...DEGRADED_KINDS].sort());
+  });
+
+  it("値は textContent で入れ、プロトタイプの名前を kind の名前に使わない", () => {
+    expect(STATUS_HTML).toContain("textContent");
+    expect(STATUS_HTML).toContain("Object.hasOwn(DEGRADED_LABELS");
+  });
+
+  // 帯は /status だけの機能。OBS に映る /bubble/* と / が同じ種類を描き始めないよう、ページ側に目印がないことを見る。
+  it("bubble.html と index.html には、帯の目印がない", () => {
+    for (const file of ["bubble.html", "index.html"]) {
+      const html = readFileSync(fileURLToPath(new URL(`../../public/${file}`, import.meta.url)), "utf-8");
+      expect(html).not.toContain("hud.degraded");
+      expect(html).not.toContain("degraded-band");
+    }
   });
 });

@@ -10,13 +10,15 @@
  * - sub / pub の isReady が 1 つでも落ちると 503
  * - xReadGroup の鮮度 (= 10 秒を超えると stale、null の戻りでも回復する)
  * - Consumer ループは Redis の失敗で exit せず、待ってから読み直す。想定外の例外では止まって 503 + stopped (exit しない)
- * - main() の配線 (= 待ち受けアドレス、生存確認のタイマー、Redis の開始)
+ * - system.degraded の配線 (= Redis の entry → 検査 → 帯の状態 → /ws の相手への hud.degraded。ack、古い event、契約の外の payload)
+ * - main() の配線 (= 待ち受けアドレス、生存確認と劣化の失効のタイマー、Redis の開始)
  * - V2_HUD_PORT の配線 (= 定数 PORT が resolveHudPort の結果になる)
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
+import { WebSocket as WSClient } from "ws";
 
 const fake = await vi.hoisted(async () => {
   const { EventEmitter } = await import("node:events");
@@ -38,6 +40,8 @@ const fake = await vi.hoisted(async () => {
     publishError: null as Error | null,
     /** xAck された ID。 */
     acks: [] as string[],
+    /** 成功した xAdd (字幕の publish) の引数。system.degraded が字幕を作らないことを確かめるのに使う。 */
+    published: [] as unknown[][],
   };
 
   /**
@@ -73,8 +77,9 @@ const fake = await vi.hoisted(async () => {
       });
     }
 
-    async xAdd(): Promise<string> {
+    async xAdd(...args: unknown[]): Promise<string> {
       if (state.publishError) throw state.publishError;
+      state.published.push(args);
       return "1-0";
     }
 
@@ -122,6 +127,7 @@ async function importServer(redisUrl: string): Promise<ServerModule> {
   fake.state.connectGate = Promise.resolve();
   fake.state.publishError = null;
   fake.state.acks.length = 0;
+  fake.state.published.length = 0;
   const mod = await import("../server.js");
   started.push(mod.server);
   return mod;
@@ -384,6 +390,179 @@ describe("/health の配線 (redis だけ偽物)", () => {
   });
 });
 
+describe("system.degraded の配線 (redis だけ偽物)", () => {
+  // 失効の確認で時計を差し替えるときの、基準の時刻 (ミリ秒)。
+  const T0 = 1_000_000;
+  const sockets: WSClient[] = [];
+  let nextEntry = 1;
+  let nextEvent = 1;
+
+  afterEach(() => {
+    sockets.splice(0).forEach((ws) => ws.terminate());
+  });
+
+  /**
+   * system.degraded の event を作る。
+   *
+   * @param payload event.payload
+   * @param ageMs ts を、今からこのミリ秒だけ前にする (60 秒より古いものは、ack だけで片付く)
+   */
+  function degradedEvent(payload: unknown, ageMs = 0): Record<string, unknown> {
+    const id = String(nextEvent++).padStart(12, "0");
+    return {
+      ver: "0.1",
+      event_id: `00000000-0000-4000-8000-${id}`,
+      ts: new Date(Date.now() - ageMs).toISOString(),
+      stream_id: "stream-wiring",
+      session_id: "session-wiring",
+      trace_id: "trace-wiring",
+      type: "system.degraded",
+      source: "lab-lounge",
+      payload,
+    };
+  }
+
+  /**
+   * 偽の XREADGROUP の次の読み取りへ、この event 群を返す (1 回の読み取りの戻りとして)。
+   *
+   * @returns Redis の entry ID。ack された ID と突き合わせるために返す
+   */
+  async function feed(events: Array<Record<string, unknown>>): Promise<string[]> {
+    await vi.waitFor(() => expect(fake.state.pendingReads).toHaveLength(1));
+    const messages = events.map((event) => ({ id: `${nextEntry++}-0`, message: { event: JSON.stringify(event) } }));
+    fake.state.pendingReads.shift()?.resolve([{ name: TEST_STREAM, messages }]);
+    return messages.map((m) => m.id);
+  }
+
+  /**
+   * V2 を偽の redis で起動し、/ws へつないで、接続直後の 1 通 (今の状態) を受けるまで待つ。
+   *
+   * @returns 読み直した module と、受信した message の配列 (先頭は接続直後の 1 通)、ログの記録、時計
+   */
+  async function startHud() {
+    const { mod } = await startServer();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const now = vi.spyOn(performance, "now").mockReturnValue(T0);
+    await mod.startRedis();
+
+    const { port } = mod.server.address() as AddressInfo;
+    const ws = new WSClient(`ws://127.0.0.1:${port}/ws`);
+    sockets.push(ws);
+    const messages: Array<Record<string, unknown>> = [];
+    ws.on("message", (data) => messages.push(JSON.parse(data.toString()) as Record<string, unknown>));
+    await vi.waitFor(() => expect(messages).toHaveLength(1));
+    return { mod, messages, warn, error, now };
+  }
+
+  it("Redis の system.degraded が /ws の相手へ hud.degraded として届き、ack される。字幕は作らず publish もしない", async () => {
+    const { messages } = await startHud();
+    expect(messages[0]).toEqual({ type: "hud.degraded", active: [] });
+
+    const ids = await feed([degradedEvent({ kind: "router_none", count: 3, model: "claude-haiku-4-5", status: 429 })]);
+
+    await vi.waitFor(() => expect(messages).toHaveLength(2));
+    expect(messages[1]).toEqual({
+      type: "hud.degraded",
+      active: [{ kind: "router_none", count: 3, model: "claude-haiku-4-5", status: 429 }],
+    });
+    await vi.waitFor(() => expect(fake.state.acks).toEqual(ids));
+    // 字幕 (hud.caption) は作らない。Redis へ書き戻すものはない。
+    expect(fake.state.published).toEqual([]);
+  });
+
+  it("count 0 の system.degraded (回復) で、その kind が /ws の相手の帯から消える", async () => {
+    const { messages } = await startHud();
+
+    await feed([degradedEvent({ kind: "tts_error", count: 2, model: null, status: null })]);
+    await vi.waitFor(() => expect(messages).toHaveLength(2));
+    await feed([degradedEvent({ kind: "tts_error", count: 0, model: null, status: null })]);
+    await vi.waitFor(() => expect(messages).toHaveLength(3));
+
+    expect(messages.map((m) => m.active)).toEqual([
+      [],
+      [{ kind: "tts_error", count: 2, model: null, status: null }],
+      [],
+    ]);
+  });
+
+  it("1 回の読み取りに複数の kind があれば、順に反映する", async () => {
+    const { messages } = await startHud();
+
+    await feed([
+      degradedEvent({ kind: "obs_disconnected", count: 1, model: null, status: null }),
+      degradedEvent({ kind: "filler_none", count: 2, model: "gemini-3.1-flash-lite", status: null }),
+    ]);
+    await vi.waitFor(() => expect(messages).toHaveLength(3));
+
+    // 並びは到着順ではなく、kind の順 (filler_none が先)
+    expect((messages[2].active as Array<{ kind: string }>).map((i) => i.kind)).toEqual(["filler_none", "obs_disconnected"]);
+  });
+
+  // 契約の外の値は、帯にも V2 の窓にも出さない。後ろの正しい event は、止まらずに処理する。
+  it("契約の外の payload は捨てて ack し、帯に出さず、値をログへ出さない", async () => {
+    const { messages, warn, error } = await startHud();
+    const marker = "MARKER-secret-text";
+
+    const ids = await feed([
+      degradedEvent({ kind: "future_kind", count: 1, model: marker, status: null }),
+      degradedEvent({ kind: "router_none", count: -1, model: null, status: null }),
+      degradedEvent(marker),
+      degradedEvent({ kind: "tts_error", count: 1, model: null, status: null }),
+    ]);
+
+    await vi.waitFor(() => expect(messages).toHaveLength(2));
+    expect(messages[1].active).toEqual([{ kind: "tts_error", count: 1, model: null, status: null }]);
+    await vi.waitFor(() => expect(fake.state.acks).toEqual(ids));
+    expect(warn).toHaveBeenCalledTimes(3);
+    expect([...warn.mock.calls, ...error.mock.calls].flat().join(" ")).not.toContain(marker);
+  });
+
+  // V2 を再起動したとき、cg-v2 に残っていた古い知らせで、もう終わった劣化の帯を出さない (字幕の古い event と同じ決まり)。
+  it("60 秒より古い system.degraded は ack だけにして、帯に出さない", async () => {
+    const { messages } = await startHud();
+
+    const ids = await feed([
+      degradedEvent({ kind: "tts_error", count: 4, model: null, status: null }, 120_000),
+      degradedEvent({ kind: "obs_disconnected", count: 1, model: null, status: null }),
+    ]);
+
+    await vi.waitFor(() => expect(messages).toHaveLength(2));
+    expect(messages[1].active).toEqual([{ kind: "obs_disconnected", count: 1, model: null, status: null }]);
+    await vi.waitFor(() => expect(fake.state.acks).toEqual(ids));
+  });
+
+  it("180 秒更新が来なければ、/ws の相手の帯から消える (L2 が止まっても、赤い帯が残らない)", async () => {
+    const { mod, messages, now } = await startHud();
+    await feed([degradedEvent({ kind: "agent_fallback", count: 1, model: "gpt-5.4", status: 503 })]);
+    await vi.waitFor(() => expect(messages).toHaveLength(2));
+
+    now.mockReturnValue(T0 + 180_001);
+    mod.sweepDegraded();
+
+    await vi.waitFor(() => expect(messages).toHaveLength(3));
+    expect(messages[2]).toEqual({ type: "hud.degraded", active: [] });
+  });
+
+  it("送り直された system.degraded で、失効の時刻が延びる", async () => {
+    const { mod, messages, now } = await startHud();
+    await feed([degradedEvent({ kind: "refusal", count: 2, model: "gpt-5.4", status: null })]);
+    await vi.waitFor(() => expect(messages).toHaveLength(2));
+
+    // 120 秒後に、同じ内容が送り直される (配り直しはしない)
+    now.mockReturnValue(T0 + 120_000);
+    const ids = await feed([degradedEvent({ kind: "refusal", count: 2, model: "gpt-5.4", status: null })]);
+    await vi.waitFor(() => expect(fake.state.acks).toEqual([expect.any(String), ...ids]));
+
+    // 最初の知らせから 180 秒を過ぎても、送り直しから数えて 180 秒以内なので残る
+    now.mockReturnValue(T0 + 240_000);
+    mod.sweepDegraded();
+    expect(messages).toHaveLength(2);
+    expect(mod.activeDegraded().map((i) => i.kind)).toEqual(["refusal"]);
+  });
+});
+
 describe("main() の配線", () => {
   // main() が始めたタイマーを次のテストへ残さない。
   const startedTimers: NodeJS.Timeout[] = [];
@@ -426,6 +605,14 @@ describe("main() の配線", () => {
     const { mod, setIntervalSpy } = await importWithMain("");
     expect(setIntervalSpy).toHaveBeenCalledWith(mod.sweepWsClients, 15_000);
     const index = setIntervalSpy.mock.calls.findIndex(([fn]) => fn === mod.sweepWsClients);
+    expect(startedTimers[index].hasRef()).toBe(false);
+  });
+
+  // 失効の確認が止まると、L2 が止まったあとも赤い帯が残り続ける。
+  it("劣化の失効のタイマーを 5 秒で始め、プロセスの終了を止めない", async () => {
+    const { mod, setIntervalSpy } = await importWithMain("");
+    expect(setIntervalSpy).toHaveBeenCalledWith(mod.sweepDegraded, 5_000);
+    const index = setIntervalSpy.mock.calls.findIndex(([fn]) => fn === mod.sweepDegraded);
     expect(startedTimers[index].hasRef()).toBe(false);
   });
 

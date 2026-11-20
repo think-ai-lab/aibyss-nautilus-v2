@@ -148,3 +148,104 @@ export function buildHudCaptionFromBubble(bubble: EventEnvelope): EventEnvelope 
   validateEvent(event);
   return event;
 }
+
+// ── system.degraded (L2 → V2) と hud.degraded (V2 → ブラウザ) ─────────────
+
+/**
+ * system.degraded の kind の許可リスト。
+ *
+ * WHY: L2 (degradation.py) が数える失敗の種類と同じ 10 種。V2 はここにない kind を捨てる。
+ *      /status の帯へ出すのは許可リストを通った値だけにして、L2 が想定外の文字列を送っても
+ *      そのまま画面へ出さない。status.html の日本語の名前の一覧とは、status.test.ts が本数を突き合わせる。
+ */
+export const DEGRADED_KINDS = [
+  "router_none",
+  "filler_none",
+  "agent_fallback",
+  "collab_error",
+  "empty_response",
+  "refusal",
+  "tts_error",
+  "pipeline_error",
+  "publish_fail",
+  "obs_disconnected",
+] as const;
+
+export type DegradedKind = (typeof DEGRADED_KINDS)[number];
+
+/**
+ * 1 種類ぶんの劣化の状態。system.degraded の payload と、hud.degraded の active の 1 件は同じ 4 項目。
+ * 例外の本文や URL は入らない (L2 が送らない約束で、V2 も payload のそれ以外の項目を読まない)。
+ */
+export interface DegradedItem {
+  kind: DegradedKind;
+  /** 連続の回数。0 は回復 (V2 は 0 を受けると、その kind を帯から外す)。 */
+  count: number;
+  /** 失敗したモデルの ID。分からなければ null。 */
+  model: string | null;
+  /** HTTP status。分からなければ null。 */
+  status: number | null;
+}
+
+/**
+ * V2 → ブラウザの WebSocket だけで流れる、今続いている劣化の一覧 (毎回、全体を送る)。
+ * Event Envelope ではなく、Redis にも流れない。
+ */
+export interface HudDegradedMessage {
+  type: "hud.degraded";
+  active: DegradedItem[];
+}
+
+const DEGRADED_KIND_SET: ReadonlySet<string> = new Set(DEGRADED_KINDS);
+
+/**
+ * model に使える文字と長さ。L2 の規則と同じ: 英数字と . - _ : / だけ、64 字まで。
+ * WHY: モデル名の形をしたものだけを画面へ出す。例外の文言 (空白や引用符を含む) は、通らない。
+ *      JS の $ は末尾の改行の前には一致しないので、"abc\n" も通らない。
+ */
+const DEGRADED_MODEL_PATTERN = /^[A-Za-z0-9._:/-]{1,64}$/;
+
+/** value が許可リストにある kind か。 */
+export function isDegradedKind(value: unknown): value is DegradedKind {
+  return typeof value === "string" && DEGRADED_KIND_SET.has(value);
+}
+
+/**
+ * system.degraded の payload を検査して、帯に出せる 4 項目へ直す。
+ *
+ * - kind が許可リストにない、count が 0 以上の整数でない、payload がオブジェクトでない → null (捨てる)
+ * - model が model の規則に合わない (空文字、長すぎる、使えない文字を含む) → null にして続ける
+ * - status が HTTP status (100〜599 の整数) でない → null にして続ける
+ * - 4 項目以外の項目は読まない (hud.degraded にも載らない)
+ *
+ * WHY: kind と count は帯の中身そのものなので、読めなければ捨てる。model と status は添え物なので、
+ *      読めなくても「劣化している」ことは伝える (捨てると、L2 の小さな不具合で失敗が帯から消える)。
+ *      読めなかった値はそのまま出さず、ログにも出さない (例外の本文が混ざりうるため)。
+ *
+ * @param payload event.payload (信頼しない値。JSON.parse の結果をそのまま渡してよい)
+ * @returns 検査を通した 1 件。捨てるときは null
+ */
+export function parseDegradedPayload(payload: unknown): DegradedItem | null {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return null;
+  const { kind, count, model, status } = payload as Record<string, unknown>;
+  if (!isDegradedKind(kind)) return null;
+  if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return null;
+  return {
+    kind,
+    count,
+    model: typeof model === "string" && DEGRADED_MODEL_PATTERN.test(model) ? model : null,
+    status: typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599 ? status : null,
+  };
+}
+
+/**
+ * 今続いている劣化の一覧から、/ws へ配る hud.degraded を作る。
+ *
+ * WHY: 項目は 4 項目だけを写して渡す。呼び出し側の項目に別の値が付いていても、/ws へは出ない。
+ */
+export function buildHudDegraded(active: readonly DegradedItem[]): HudDegradedMessage {
+  return {
+    type: "hud.degraded",
+    active: active.map(({ kind, count, model, status }) => ({ kind, count, model, status })),
+  };
+}

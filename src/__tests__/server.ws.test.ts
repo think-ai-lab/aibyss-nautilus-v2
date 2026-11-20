@@ -11,8 +11,11 @@
  * - broadcast 関数で接続済み全クライアントに message が同報される
  * - close 後にクライアントが wsClients から削除される
  * - 生存確認 (= pong を返さない相手を 2 周期で切る。sweepWsClients を直接呼ぶので時間に頼らない)
+ * - 劣化の帯 (= hud.degraded): 接続直後の 1 通、変わったときだけ全員へ配る、回復 (count 0) で消える、
+ *   180 秒の失効 (= performance.now を差し替えて進める)
  *
  * 実 Redis Consumer ループ + L2 publish の統合は範囲外 (= E2E 実走で確認)。
+ * system.degraded が Redis の entry から hud.degraded になるまでの配線は server.wiring.test.ts が通す。
  */
 
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
@@ -43,11 +46,32 @@ afterAll(async () => {
   });
 });
 
-/** WebSocket client の open 完了を待つ helper。 */
-function waitOpen(ws: WSClient): Promise<void> {
+/** V2 が /ws へ配る hud.degraded (今続いている劣化の一覧)。 */
+interface DegradedMessage {
+  type: string;
+  active: Array<Record<string, unknown>>;
+}
+
+/**
+ * WebSocket client の open と、接続直後に V2 が必ず送る hud.degraded (今の劣化の状態) の受信を待つ helper。
+ *
+ * WHY: この 1 通を待たずに message を数え始めると、broadcast より前に届いたこの 1 通が混ざり、
+ *      「最初の message が自分の broadcast」という前提の確認が、届く順次第で崩れる。
+ *      message が届くのは open の後なので、open の完了も確かめたことになる。
+ *
+ * @returns 接続直後に届いた hud.degraded
+ */
+function waitOpen(ws: WSClient): Promise<DegradedMessage> {
   return new Promise((resolve, reject) => {
-    ws.once("open", () => resolve());
-    ws.once("error", reject);
+    const timer = setTimeout(() => reject(new Error("接続直後の hud.degraded が届かない")), 2000);
+    ws.once("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    ws.once("message", (data) => {
+      clearTimeout(timer);
+      resolve(JSON.parse(data.toString()) as DegradedMessage);
+    });
   });
 }
 
@@ -312,5 +336,287 @@ describe("WebSocket の生存確認 (sweepWsClients)", () => {
     mod.sweepWsClients();
     expect(broken.terminate).toHaveBeenCalledTimes(1);
     expect(healthy.terminate).not.toHaveBeenCalled();
+  });
+});
+
+describe("劣化の帯 (hud.degraded)", () => {
+  let mod: typeof import("../server.js");
+  let hudUrl = "";
+  // テストが途中で失敗しても server.close が待ち続けないよう、開いた接続は afterEach で必ず閉じる。
+  const opened: WSClient[] = [];
+  // 失効の確認で時計を差し替えるときの、基準の時刻 (ミリ秒)。
+  const T0 = 1_000_000;
+
+  // WHY: 劣化の状態は module の変数なので、テストごとに module を読み直して、空から始める。
+  beforeEach(async () => {
+    vi.stubEnv("REDIS_URL", "");
+    vi.resetModules();
+    mod = await import("../server.js");
+    await new Promise<void>((resolve) => {
+      mod.server.listen(0, "127.0.0.1", resolve);
+    });
+    hudUrl = `ws://127.0.0.1:${(mod.server.address() as AddressInfo).port}/ws`;
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    opened.splice(0).forEach((ws) => ws.terminate());
+    await new Promise<void>((resolve, reject) => {
+      mod.server.close((err) => (err ? reject(err) : resolve()));
+    });
+  });
+
+  /**
+   * /ws へつなぎ、接続直後の 1 通を受けてから、以降の message を messages へ集める。
+   *
+   * @returns つないだクライアントと、接続直後の 1 通と、その後に届いた message の配列
+   */
+  async function connectHud(): Promise<{ ws: WSClient; snapshot: DegradedMessage; messages: DegradedMessage[] }> {
+    const ws = new WSClient(hudUrl);
+    opened.push(ws);
+    const snapshot = await waitOpen(ws);
+    const messages: DegradedMessage[] = [];
+    ws.on("message", (data) => messages.push(JSON.parse(data.toString()) as DegradedMessage));
+    return { ws, snapshot, messages };
+  }
+
+  /** 何も届かないことを確かめるための、短い待ち。 */
+  const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 80));
+
+  /** performance.now を固定して、時計を進められるようにする。 */
+  function freezeClock(): { at: (ms: number) => void } {
+    const now = vi.spyOn(performance, "now").mockReturnValue(T0);
+    return { at: (ms) => void now.mockReturnValue(T0 + ms) };
+  }
+
+  const item = (kind: string, count: number, model: string | null = null, status: number | null = null) =>
+    ({ kind, count, model, status }) as import("../events.js").DegradedItem;
+
+  describe("接続直後の 1 通", () => {
+    it("今続いている劣化がなければ、空の active を 1 通だけ送る", async () => {
+      const { snapshot, messages } = await connectHud();
+      expect(snapshot).toEqual({ type: "hud.degraded", active: [] });
+      await settle();
+      expect(messages).toEqual([]);
+    });
+
+    it("劣化が続いていれば、今の状態を kind の順に並べて送る (ページを再読込しても帯が戻る)", async () => {
+      // 届いた順と、kind の並びを逆にして、並びが到着順でないことも確かめる。
+      mod.applyDegraded(item("obs_disconnected", 12));
+      mod.applyDegraded(item("router_none", 3, "claude-haiku-4-5", 429));
+
+      const { snapshot } = await connectHud();
+
+      expect(snapshot).toEqual({
+        type: "hud.degraded",
+        active: [
+          { kind: "router_none", count: 3, model: "claude-haiku-4-5", status: 429 },
+          { kind: "obs_disconnected", count: 12, model: null, status: null },
+        ],
+      });
+    });
+
+    it("つなぎ直した相手にも、その時点の状態が届く", async () => {
+      const first = await connectHud();
+      mod.applyDegraded(item("tts_error", 1));
+      await waitForLength(first.messages, 1);
+      first.ws.close();
+      await new Promise<void>((resolve) => first.ws.once("close", () => resolve()));
+
+      const second = await connectHud();
+
+      expect(second.snapshot.active).toEqual([{ kind: "tts_error", count: 1, model: null, status: null }]);
+    });
+
+    it("回復した後につないだ相手には、空が届く (V2 を再起動したあとの再接続も、前の帯を残さない)", async () => {
+      mod.applyDegraded(item("tts_error", 1));
+      mod.applyDegraded(item("tts_error", 0));
+
+      const { snapshot } = await connectHud();
+
+      expect(snapshot.active).toEqual([]);
+    });
+  });
+
+  describe("全員へ配る", () => {
+    it("状態が変わるたびに、つながっている全員へ active の全体を配る", async () => {
+      const a = await connectHud();
+      const b = await connectHud();
+
+      mod.applyDegraded(item("router_none", 1, "claude-haiku-4-5", 429));
+      mod.applyDegraded(item("router_none", 2, "claude-haiku-4-5", 429));
+      mod.applyDegraded(item("tts_error", 1));
+      await waitForLength(a.messages, 3);
+      await waitForLength(b.messages, 3);
+
+      const expected = [
+        [{ kind: "router_none", count: 1, model: "claude-haiku-4-5", status: 429 }],
+        [{ kind: "router_none", count: 2, model: "claude-haiku-4-5", status: 429 }],
+        [
+          { kind: "router_none", count: 2, model: "claude-haiku-4-5", status: 429 },
+          { kind: "tts_error", count: 1, model: null, status: null },
+        ],
+      ];
+      for (const client of [a, b]) {
+        expect(client.messages.map((m) => m.type)).toEqual(["hud.degraded", "hud.degraded", "hud.degraded"]);
+        expect(client.messages.map((m) => m.active)).toEqual(expected);
+      }
+    });
+
+    // L2 は続いている間、同じ内容を 60 秒ごとに送り直す。そのたびに全員の帯を描き直させない。
+    it("同じ内容を送り直されても、配り直さない", async () => {
+      const { messages } = await connectHud();
+
+      mod.applyDegraded(item("refusal", 2, "gpt-5.4-mini"));
+      mod.applyDegraded(item("refusal", 2, "gpt-5.4-mini"));
+      mod.applyDegraded(item("refusal", 2, "gpt-5.4-mini"));
+      await waitForLength(messages, 1);
+      await settle();
+
+      expect(messages).toHaveLength(1);
+    });
+
+    it("count 0 (回復) で、その kind だけが消えて、全員へ配る", async () => {
+      const { messages } = await connectHud();
+      mod.applyDegraded(item("router_none", 2));
+      mod.applyDegraded(item("tts_error", 1));
+
+      mod.applyDegraded(item("router_none", 0));
+      mod.applyDegraded(item("tts_error", 0));
+      await waitForLength(messages, 4);
+
+      expect(messages.map((m) => m.active.map((i) => i.kind))).toEqual([
+        ["router_none"],
+        ["router_none", "tts_error"],
+        ["tts_error"],
+        [],
+      ]);
+    });
+
+    it("続いていない kind の回復 (count 0) は、何も配らない", async () => {
+      const { messages } = await connectHud();
+
+      mod.applyDegraded(item("publish_fail", 0));
+      await settle();
+
+      expect(messages).toEqual([]);
+    });
+
+    it("/ws へ出るのは契約の 4 項目だけで、Event Envelope の項目を持たない", async () => {
+      const { messages } = await connectHud();
+
+      mod.applyDegraded(item("agent_fallback", 1, "gpt-5.4", 503));
+      await waitForLength(messages, 1);
+
+      const [message] = messages;
+      expect(Object.keys(message).sort()).toEqual(["active", "type"]);
+      expect(Object.keys(message.active[0]).sort()).toEqual(["count", "kind", "model", "status"]);
+    });
+  });
+
+  // L2 が止まったり、回復の 0 を送れなかったりしても、赤い帯が残り続けないための失効。
+  describe("180 秒の失効", () => {
+    it("180 秒更新がなければ消えて、全員へ空を配る。ちょうど 180 秒はまだ残る", async () => {
+      const clock = freezeClock();
+      const { messages } = await connectHud();
+      mod.applyDegraded(item("router_none", 2));
+      await waitForLength(messages, 1);
+
+      clock.at(180_000);
+      mod.sweepDegraded();
+      await settle();
+      expect(messages).toHaveLength(1);
+      expect(mod.activeDegraded().map((i) => i.kind)).toEqual(["router_none"]);
+
+      clock.at(180_001);
+      mod.sweepDegraded();
+      await waitForLength(messages, 2);
+      expect(messages[1]).toEqual({ type: "hud.degraded", active: [] });
+      expect(mod.activeDegraded()).toEqual([]);
+    });
+
+    it("同じ内容でも、送り直されるたびに失効の時刻が延びる", async () => {
+      const clock = freezeClock();
+      const { messages } = await connectHud();
+      mod.applyDegraded(item("router_none", 2));
+      await waitForLength(messages, 1);
+
+      // 100 秒後の送り直し (内容は同じなので配り直さない) で、失効は 100 秒の時点から数え直す。
+      clock.at(100_000);
+      mod.applyDegraded(item("router_none", 2));
+      clock.at(279_999);
+      mod.sweepDegraded();
+      await settle();
+      expect(messages).toHaveLength(1);
+
+      clock.at(280_001);
+      mod.sweepDegraded();
+      await waitForLength(messages, 2);
+      expect(messages[1].active).toEqual([]);
+    });
+
+    it("kind ごとに別々に失効する", async () => {
+      const clock = freezeClock();
+      const { messages } = await connectHud();
+      mod.applyDegraded(item("router_none", 1));
+      clock.at(100_000);
+      mod.applyDegraded(item("tts_error", 1));
+      await waitForLength(messages, 2);
+
+      clock.at(180_001);
+      mod.sweepDegraded();
+      await waitForLength(messages, 3);
+      expect(messages[2].active.map((i) => i.kind)).toEqual(["tts_error"]);
+
+      clock.at(280_001);
+      mod.sweepDegraded();
+      await waitForLength(messages, 4);
+      expect(messages[3].active).toEqual([]);
+    });
+
+    it("失効した後に同じ kind が戻ってくれば、また出る", async () => {
+      const clock = freezeClock();
+      const { messages } = await connectHud();
+      mod.applyDegraded(item("obs_disconnected", 5));
+      clock.at(180_001);
+      mod.sweepDegraded();
+
+      mod.applyDegraded(item("obs_disconnected", 1));
+      await waitForLength(messages, 3);
+
+      expect(messages.map((m) => m.active.map((i) => `${i.kind}:${i.count}`))).toEqual([
+        ["obs_disconnected:5"],
+        [],
+        ["obs_disconnected:1"],
+      ]);
+    });
+
+    // 失効の確認 (5 秒ごと) の前でも、期限を過ぎた状態を新しい相手へ見せない。
+    it("失効の確認が走る前でも、つないだ相手には失効した kind を送らない", async () => {
+      const clock = freezeClock();
+      mod.applyDegraded(item("router_none", 2));
+      mod.applyDegraded(item("tts_error", 1));
+      clock.at(100_000);
+      mod.applyDegraded(item("tts_error", 1));
+
+      clock.at(181_000);
+      const { snapshot } = await connectHud();
+
+      expect(snapshot.active.map((i) => i.kind)).toEqual(["tts_error"]);
+    });
+
+    it("期限を過ぎた kind は、次の更新のときにも一覧へ残さない", async () => {
+      const clock = freezeClock();
+      const { messages } = await connectHud();
+      mod.applyDegraded(item("router_none", 2));
+      await waitForLength(messages, 1);
+
+      clock.at(181_000);
+      mod.applyDegraded(item("tts_error", 1));
+      await waitForLength(messages, 2);
+
+      expect(messages[1].active.map((i) => i.kind)).toEqual(["tts_error"]);
+    });
   });
 });

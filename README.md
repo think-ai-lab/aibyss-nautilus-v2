@@ -4,12 +4,13 @@ A.I.byss Suite の **観測器（HUD）**。HUD サーバ + OBS オーバーレ�
 `tts.done` / `bubble.update` / `character.status.update` を Redis Streams から購読し、
 ブラウザ (WebSocket) へリアルタイムに字幕・吹き出し・キャラクター状態を broadcast する。
 `tts.done` からは `hud.caption` を生成して Redis に publish し直し、C2 にも残る。
+L2 が LLM・TTS・OBS などの失敗を数えて送る `system.degraded` は、開発者向けの `/status` に赤い帯で出す（OBS に映るページには出さない）。
 
 > 深海の潮流（配信の流れ）を読み、配信者がコンテンツに集中できるよう支える観測器。
 
 関連リポジトリ: [L2 = aibyss-lab-lounge](https://github.com/think-ai-lab/aibyss-lab-lounge)（会話ランタイム / 発行元）・[C2 = aibyss-coral-chronicle](https://github.com/think-ai-lab/aibyss-coral-chronicle)（歴史書 / RAG）・[aibyss-workspace](https://github.com/think-ai-lab/aibyss-workspace)（港 / 共通スキーマ）。
 
-> **テスト**: 235 件 (= bus + events + events.bubble + status + bubble + server.routes + server.ws + server.wiring + run-scripts + bus.integration)。bus.integration の 7 件は、テスト専用の Redis（aibyss-workspace の compose の `redis-test`、127.0.0.1:16379）を使い、`REDIS_TEST_URL` がないと skip する（aibyss-workspace の `scripts/check-all.ps1` が起動から片付けまでを行う）
+> **テスト**: 383 件 (= bus + events + events.bubble + events.degraded + status + bubble + server.routes + server.ws + server.wiring + run-scripts + bus.integration)。bus.integration の 8 件は、テスト専用の Redis（aibyss-workspace の compose の `redis-test`、127.0.0.1:16379）を使い、`REDIS_TEST_URL` がないと skip する（aibyss-workspace の `scripts/check-all.ps1` が起動から片付けまでを行う）
 > **実装状況** (2026-05-25):
 > - Phase 0.5-B-α — `/status` キャラクター状態 dashboard (= mimi/chisame/sakura/octamaid/ruka の READY/THINKING/TOOL_CALLING/RAISEHAND/TALKING を card 表示)
 > - Phase 0.5-E — bubble 3 系統分離 (raisehand / speech_status / speech_content category)
@@ -17,13 +18,14 @@ A.I.byss Suite の **観測器（HUD）**。HUD サーバ + OBS オーバーレ�
 > - Phase 0.5-H-5/H-7 — `Cache-Control: no-store` + V2 起動時刻注入 (= OBS CEF cache 問題対策)
 > - Phase 0.5-K — approval / status hide / pose neutral / done event の 5 段階 UX 改善
 > - Phase 0.5-L — SSE → WebSocket 移行 (= Chromium per-origin 接続上限 6 突破、WS 上限 255)
+> - 劣化の赤い帯 — L2 の `system.degraded` を種類ごとにまとめ、`/status` の赤い帯にだけ出す (= [確かめ方](#劣化の赤い帯を確かめるstatus))
 
 ### HUD エンドポイント
 
 | URL | 用途 | OBS ブラウザソースサイズ目安 |
 |-----|------|----------------------|
 | `http://127.0.0.1:3200/` | 字幕 + イベントログ (= 開発用) | フル画面 |
-| `http://127.0.0.1:3200/status` | キャラクター状態 dashboard (= 開発者向け、配信外) | フル画面 |
+| `http://127.0.0.1:3200/status` | キャラクター状態 dashboard + 劣化の赤い帯 (= 開発者向け、配信外) | フル画面 |
 | `http://127.0.0.1:3200/ws` | WebSocket endpoint (= 全 bubble + status が接続) | (= 直接アクセス不要) |
 | `http://127.0.0.1:3200/health` | サーバの状態 (= [読み方](#サーバの状態を確かめるhealth)) | (= OBS には置かない) |
 | `http://127.0.0.1:3200/bubble/raisehand/{mimi,chisame,sakura}` | キャラ別挙手 bubble (= 3 sources) | 300×200 (= 立ち絵隣) |
@@ -115,7 +117,7 @@ curl -s -w "\n%{http_code}\n" http://127.0.0.1:3200/health
 
 **生存確認**: V2 は WebSocket の相手へ 15 秒ごとに ping を送り、次の周期までに pong を返さなかった相手を切る。PC のスリープや NIC の切り替えのように切断の通知なしに消えた相手も、30 秒以内に `ws_clients` の数から消える。ブラウザは自動で pong を返すので、OBS 側の設定は要らない。切られたページは 3 秒後に自分で繋ぎ直す。
 
-**Redis が落ちたとき**: V2 は終了せず、1 秒待ってからつなぎ直し、group の作成からやり直す（group が消えていれば作り直す）。その間の `/health` は 503（`consumer: stale`）で、Redis が戻れば再起動なしで 200 に戻る。publish に失敗した `tts.done` などは ack せずに残し、つなぎ直した後に自分の未 ack（PEL）から読み直して字幕を作り直す（G-5）。publish の後、ack の前に切れたときは、同じ `tts.done` の字幕が 2 回出ることがある（取りこぼさない側に倒しているため）。`ts` が `V2_STALE_EVENT_SEC`（既定 60 秒）より古い event は ack だけにし、字幕も bubble も流さない（止まっていた間の分を OBS へ一斉に流さないため）。
+**Redis が落ちたとき**: V2 は終了せず、1 秒待ってからつなぎ直し、group の作成からやり直す（group が消えていれば作り直す）。その間の `/health` は 503（`consumer: stale`）で、Redis が戻れば再起動なしで 200 に戻る。publish に失敗した `tts.done` などは ack せずに残し、つなぎ直した後に自分の未 ack（PEL）から読み直して字幕を作り直す（G-5）。publish の後、ack の前に切れたときは、同じ `tts.done` の字幕が 2 回出ることがある（取りこぼさない側に倒しているため）。`ts` が `V2_STALE_EVENT_SEC`（既定 60 秒）より古い event は ack だけにし、字幕も bubble も劣化の帯も流さない（止まっていた間の分を OBS へ一斉に流さないため）。
 
 > **`consumer: stopped` のまま戻らないとき**: Consumer ループが想定外の例外で止まっている。V2 は終了せず `/health` を 503 で返し続けるので、V2 のログの `Consumer ループが想定外の例外で止まりました` を確かめて、V2 を起動し直す。`/health` に繋がらないのは、V2 が起動していないか、ポートが違うとき。
 
@@ -142,6 +144,50 @@ curl -s -w "\n%{http_code}\n" http://127.0.0.1:3200/health
    route -n get 192.0.2.10 | grep interface   # HUD へ向かう通信が出ていく NIC（例: en0）
    ipconfig getifaddr en0                     # その NIC のアドレス。HUD の機械の Firewall ではこれを許可する
    ```
+
+### 劣化の赤い帯を確かめる（`/status`）
+
+L2 は LLM・TTS・OBS などの失敗を種類ごとに数え、続いている間だけ `system.degraded` を Redis へ送る。V2 はそれを種類ごとの最新の状態にまとめ、開発者向けの `/status` の上部に赤い帯で出す。配信の画面に映る `/bubble/*` と `/` には出さない（`hud.degraded` を、知らない type として無視する）。
+
+```
+⚠ 劣化中  [ルーターの判定失敗 3 回連続 claude-haiku-4-5 HTTP 429]  [OBS 未接続 12 回連続]
+```
+
+`system.degraded` の payload は次の 4 項目だけ（例: `aibyss-workspace/specs/examples/system.degraded.json`）。V2 は 4 項目以外を読まず、`/ws` にも流さない。
+
+| 項目 | 意味 | V2 の検査 |
+|------|------|-----------|
+| `kind` | 失敗の種類（下の 10 種） | 許可リストにない kind は捨てる |
+| `count` | 連続の回数。**0 は回復** | 0 以上の整数でなければ捨てる |
+| `model` | 失敗したモデルの ID、または `null` | 英数字と `. - _ : /` だけ、64 字まで。外れたら `null` にして続ける |
+| `status` | HTTP status、または `null` | 100〜599 の整数でなければ `null` にして続ける |
+
+| kind | 帯の名前 | 意味 |
+|------|----------|------|
+| `router_none` | ルーターの判定失敗 | 発話の振り分けに使う LLM から、判定が得られなかった |
+| `filler_none` | つなぎ台詞の生成失敗 | つなぎの一言を作る LLM から、台詞が得られなかった |
+| `agent_fallback` | Agent の代替応答 | Agent（道具を使う経路）が失敗し、代わりの応答に切り替えた |
+| `collab_error` | 協働の失敗 | 別のキャラへの問いかけ（`ask_character`）が失敗した |
+| `empty_response` | 空の応答 | LLM の応答の本文が空だった |
+| `refusal` | 応答の拒否 | モデルが回答を拒否した |
+| `tts_error` | 音声合成の失敗 | 音声合成（TTS）が失敗した |
+| `pipeline_error` | Pipeline 失敗 | 1 ターンの処理が最後まで通らなかった |
+| `publish_fail` | イベント送信の失敗 | Redis へのイベントの送信が失敗した |
+| `obs_disconnected` | OBS 未接続 | OBS（立ち絵）へ繋がっていない |
+
+- **種類ごとの最新の状態**: V2 は kind ごとに最新の `count` / `model` / `status` だけを持つ。`count` が 0 の知らせ（回復）を受けると、その kind を帯から外す。
+- **180 秒の失効**: 続いている間、L2 は同じ kind を 60 秒ごとに送り直す。180 秒（送り直し 3 回分）更新がなければ、V2 が帯から外す。L2 が止まったり回復の知らせを送れなかったりしても、赤い帯が残り続けない。確認は 5 秒ごとなので、実際に消えるのは 180〜185 秒後。
+- **配り方**: 一覧が変わったときだけ、`/ws` の全員へ `{"type":"hud.degraded","active":[{"kind":"router_none","count":3,"model":"claude-haiku-4-5","status":429}]}` を送る。`hud.degraded` は V2 からブラウザへだけ流れる。Event Envelope ではなく、Redis にも流れない。`active` は毎回、今続いている全体で、kind の許可リストの順に並ぶ。
+- **ページを開き直したとき**: `/ws` へ繋いだ直後にも、今の状態を 1 通送る（劣化がなければ空の `active`）。ページを再読込しても、V2 を再起動して繋ぎ直しても、帯は今の状態に揃う。V2 を再起動すると状態は空に戻り、続いている種類は L2 が 60 秒以内に送り直す。
+- **古い知らせ**: `ts` が `V2_STALE_EVENT_SEC`（既定 60 秒）より古い知らせは使わない。
+
+帯が出ない・消えないときは、次を確かめる。
+
+| 症状 | 確かめること |
+|------|--------------|
+| L2 が失敗しているのに帯が出ない | `/health` の `stream` が、L2 の送り先と同じストリームか（dev は `aibyss:events-dev`）。Redis が止まっている間は、L2 も V2 も知らせを届けられない。V2 の窓に `system.degraded の payload が契約の外です` が出ていれば、L2 の送る値が契約と食い違っている（値は出さない） |
+| 帯が消えない | 回復（`count` 0）の知らせが届いていなければ、最後の知らせから 180〜185 秒後に消える。それより長く残るなら、L2 が送り直し続けている（失敗が続いている） |
+| ページを開いたとき、帯が一瞬遅れて出る | `/ws` へ繋いだ直後の 1 通で描くので、接続が済むまでは出ない（右上が「接続済み」になっているか） |
 
 ## real E2E での HUD 確認（Phase 1〜5 完了後）
 
@@ -210,12 +256,14 @@ flowchart TD
     SV --> H1["tts.done → buildHudCaption()<br/>→ XADD hud.caption + broadcast"]
     SV --> H2["bubble.update → normalizeBubbleCategory()<br/>→ broadcast（raisehand / speech_status / speech_content）"]
     SV --> H3["character.status.update → broadcast（素通し）"]
+    SV --> H4["system.degraded → parseDegradedPayload()<br/>→ 種類ごとの最新の状態（count 0 で消す・180 秒で失効）<br/>→ 変わったときだけ hud.degraded を broadcast"]
     H1 --> WSB["WebSocket broadcast<br/>（/ws、wsClients Set 全員に同報）"]
     H2 --> WSB
     H3 --> WSB
-    WSB --> BH["public/bubble.html<br/>（8 sources、URL pathname で mode + character 判定）"]
-    WSB --> SH["public/status.html<br/>（/status dashboard、全キャラ状態 card）"]
-    WSB --> IH["public/index.html<br/>（開発用、字幕 + event ログ）"]
+    H4 --> WSB
+    WSB --> BH["public/bubble.html<br/>（8 sources、URL pathname で mode + character 判定。hud.degraded は無視）"]
+    WSB --> SH["public/status.html<br/>（/status dashboard、全キャラ状態 card + 劣化の赤い帯）"]
+    WSB --> IH["public/index.html<br/>（開発用、字幕 + event ログ。hud.degraded は無視）"]
 ```
 
 **Guardrails**
@@ -239,7 +287,7 @@ flowchart TD
 | `V2_HUD_PORT` | `3200` | HUD サーバのポート。空と空白だけは未指定と同じく `3200`。数として読めない値は既定へ戻さず、起動に失敗する |
 | `V2_HUD_HOST` | `127.0.0.1` | HUD サーバのバインドホスト。HUD は認証なしなので既定は同じ機械からだけ見える。空と `localhost` も `127.0.0.1` として扱う（空のままだと全 NIC で待ち受け、`localhost` のままだと `::1` で待ち受けて起動の点検と食い違うため）。OBS を別の PC で動かすときは `0.0.0.0` にし、Firewall で受信元をその PC に絞る（OBS の URL は `http://<この機械の IP>:3200/...`、繋がらないときは[確認の手順](#obs-を別の-pc-で動かすときの確認)） |
 | `AIBYSS_SCHEMA_PATH` | （自動探索） | `event-envelope-0.1.schema.json` への絶対パス |
-| `V2_STALE_EVENT_SEC` | `60` | これより古い event（`ts` で判定）は ack だけにし、字幕も bubble も流さない。空、0 以下、数として読めない値は 60 |
+| `V2_STALE_EVENT_SEC` | `60` | これより古い event（`ts` で判定）は ack だけにし、字幕も bubble も劣化の帯も流さない。空、0 以下、数として読めない値は 60 |
 
 ## Step 6 スモークテスト — V2 の役割と成功判定
 
