@@ -655,4 +655,412 @@ describe("GET / (字幕 HUD)", () => {
     expect(timers).toEqual([]);
     warn.mockRestore();
   });
+
+  // 劣化の帯は /status だけの機能。OBS の PC からも開かれうるこのページは、知らない type として無視し続ける。
+  it("hud.degraded は無視する (= 字幕もログも変えず、タイマーも使わない)", async () => {
+    const { element, sockets, timers } = runIndexScript(await fetchIndexHtml());
+
+    sockets[0].onmessage({ data: JSON.stringify(HUD_DEGRADED) });
+
+    expect(element("caption-area").textContent).toBe("");
+    expect(element("caption-area").classes.has("visible")).toBe(false);
+    expect(element("log-entries").children).toEqual([]);
+    expect(timers).toEqual([]);
+
+    // 受信の経路が生きていることの確認 (hud.caption は今までどおり字幕とログに出る)
+    sockets[0].onmessage({ data: JSON.stringify({ type: "hud.caption", payload: { text: "字幕", display_ms: 1000 } }) });
+    expect(element("caption-area").textContent).toBe("字幕");
+    expect(element("log-entries").children).toHaveLength(1);
+  });
+});
+
+/** 劣化が続いているときに V2 が /ws へ配る hud.degraded (Event Envelope ではなく、payload を持たない)。 */
+const HUD_DEGRADED = {
+  type: "hud.degraded",
+  active: [
+    { kind: "router_none", count: 3, model: "claude-haiku-4-5", status: 429 },
+    { kind: "obs_disconnected", count: 12, model: null, status: null },
+  ],
+};
+
+/**
+ * /status と /bubble/* のインライン script が触る範囲だけを持つ、偽の DOM。
+ *
+ * WHY: / の FakeElement より多くを持つ。
+ *      - textContent への代入は子要素を消す (本物と同じ。帯は毎回これで空にしてから描き直す)
+ *      - innerHTML への代入を記録する (帯の描画が HTML として解釈する経路を通っていないことを確かめるため)
+ *      - id を付けた要素が getElementById で見つかる (キャラのカードの更新が、帯の追加のあとも動くことを確かめるため)
+ */
+class FakePage {
+  /** getElementById で見つかる要素。HTML に最初からある要素は、聞かれたときに作る。 */
+  readonly elements = new Map<string, FakePageElement>();
+  /** innerHTML へ代入された文字列を、代入された順に。 */
+  readonly innerHtmlWrites: string[] = [];
+  readonly body = new FakePageElement(this);
+  private readonly selected = new Map<string, FakePageElement>();
+
+  getElementById = (id: string): FakePageElement => {
+    const found = this.elements.get(id) ?? new FakePageElement(this);
+    this.elements.set(id, found);
+    return found;
+  };
+
+  createElement = (): FakePageElement => new FakePageElement(this);
+
+  /** 同じセレクタには同じ要素を返す (HTML を解釈しない偽の DOM での、固定の部品の代わり)。 */
+  querySelector = (selector: string): FakePageElement => {
+    const found = this.selected.get(selector) ?? new FakePageElement(this);
+    this.selected.set(selector, found);
+    return found;
+  };
+}
+
+class FakePageElement {
+  className = "";
+  hidden = false;
+  readonly children: Array<FakePageElement | string> = [];
+  readonly classes = new Set<string>();
+  readonly classList = {
+    add: (name: string): void => void this.classes.add(name),
+    remove: (name: string): void => void this.classes.delete(name),
+  };
+  private ownText = "";
+  private ownHtml = "";
+  private ownId = "";
+  private readonly selected = new Map<string, FakePageElement>();
+
+  constructor(private readonly page: FakePage) {}
+
+  /** 子要素があればその文字列をつないだもの (本物の textContent と同じ)。なければ代入された文字列。 */
+  get textContent(): string {
+    if (this.children.length === 0) return this.ownText;
+    return this.children.map((child) => (typeof child === "string" ? child : child.textContent)).join("");
+  }
+
+  set textContent(value: string) {
+    this.children.length = 0;
+    this.ownText = String(value);
+  }
+
+  get innerHTML(): string {
+    return this.ownHtml;
+  }
+
+  set innerHTML(value: string) {
+    this.ownHtml = value;
+    this.page.innerHtmlWrites.push(value);
+  }
+
+  get id(): string {
+    return this.ownId;
+  }
+
+  set id(value: string) {
+    this.ownId = value;
+    this.page.elements.set(value, this);
+  }
+
+  append(...nodes: Array<FakePageElement | string>): void {
+    this.children.push(...nodes);
+  }
+
+  appendChild(node: FakePageElement): FakePageElement {
+    this.children.push(node);
+    return node;
+  }
+
+  querySelector(selector: string): FakePageElement {
+    const found = this.selected.get(selector) ?? new FakePageElement(this.page);
+    this.selected.set(selector, found);
+    return found;
+  }
+}
+
+/**
+ * ページのインライン script を実ブラウザなしで動かすための、共通の材料を作る。
+ *
+ * @param html ページの HTML
+ * @param extraGlobals script に渡す、そのページ固有のグローバル
+ */
+function runPageScript(html: string, extraGlobals: Record<string, unknown> = {}) {
+  const script = /<script>([\s\S]*?)<\/script>/.exec(html)?.[1];
+  if (!script) throw new Error("HTML にインライン script が見つからない");
+
+  const page = new FakePage();
+  const sockets: FakeWebSocket[] = [];
+  const timers: Array<() => void> = [];
+
+  runInNewContext(script, {
+    document: page,
+    WebSocket: class extends FakeWebSocket {
+      constructor(url: string) {
+        super(url);
+        sockets.push(this);
+      }
+    },
+    location: { protocol: "http:", host: "192.0.2.10:3200" },
+    setTimeout: (fn: () => void) => timers.push(fn),
+    clearTimeout: () => {},
+    console,
+    ...extraGlobals,
+  });
+  return { dom: page, sockets, timers, element: page.getElementById };
+}
+
+/** /status のインライン script を動かす。 */
+function runStatusScript(html: string) {
+  return runPageScript(html);
+}
+
+/**
+ * /bubble/* のインライン script を、指定の URL のパスで動かす。
+ *
+ * @param pathname 開いたページのパス (例: /bubble/status/mimi)。モードとキャラはこれから決まる
+ */
+function runBubbleScript(html: string, pathname: string) {
+  return runPageScript(html, { window: { location: { pathname } } });
+}
+
+describe("GET /status (劣化の帯)", () => {
+  async function fetchStatusHtml(): Promise<string> {
+    const res = await fetch(`${baseUrl}/status`);
+    expect(res.status).toBe(200);
+    return res.text();
+  }
+
+  /** 帯の中の項目 (li) を、1 件ずつの文字列にする。 */
+  function bandItems(page: ReturnType<typeof runStatusScript>): string[] {
+    return (page.element("degraded-list").children as FakePageElement[]).map((li) => li.textContent);
+  }
+
+  it("HTML に、最初は隠れている帯の要素がある", async () => {
+    const html = await fetchStatusHtml();
+    expect(html).toMatch(/<div id="degraded-band"[^>]*\bhidden\b/);
+    expect(html).toContain('id="degraded-list"');
+  });
+
+  it("hud.degraded の active を、kind の名前・回数・モデル・status で帯に描く", async () => {
+    const page = runStatusScript(await fetchStatusHtml());
+
+    page.sockets[0].onmessage({ data: JSON.stringify(HUD_DEGRADED) });
+
+    expect(page.element("degraded-band").hidden).toBe(false);
+    expect(bandItems(page)).toEqual(["ルーターの判定失敗3 回連続claude-haiku-4-5HTTP 429", "OBS 未接続12 回連続"]);
+    // 部品ごとに class が付く (見た目はこの class で決まる)
+    const [first] = page.element("degraded-list").children as FakePageElement[];
+    expect((first.children as FakePageElement[]).map((part) => part.className)).toEqual([
+      "degraded-kind",
+      "degraded-count",
+      "degraded-model",
+      "degraded-status",
+    ]);
+  });
+
+  it("10 種の kind のどれにも、日本語の名前が付く (kind の文字列をそのまま出さない)", async () => {
+    const page = runStatusScript(await fetchStatusHtml());
+    const kinds = [
+      "router_none",
+      "filler_none",
+      "agent_fallback",
+      "collab_error",
+      "empty_response",
+      "refusal",
+      "tts_error",
+      "pipeline_error",
+      "publish_fail",
+      "obs_disconnected",
+    ];
+
+    page.sockets[0].onmessage({
+      data: JSON.stringify({ type: "hud.degraded", active: kinds.map((kind) => ({ kind, count: 1, model: null, status: null })) }),
+    });
+
+    const names = bandItems(page).map((text) => text.replace(/1 回連続$/, ""));
+    expect(names).toHaveLength(10);
+    for (const [i, kind] of kinds.entries()) {
+      expect(names[i]).not.toBe(kind);
+      expect(names[i]).not.toContain("_");
+    }
+  });
+
+  it("モデルと status がない項目は、名前と回数だけを描く", async () => {
+    const page = runStatusScript(await fetchStatusHtml());
+
+    page.sockets[0].onmessage({
+      data: JSON.stringify({ type: "hud.degraded", active: [{ kind: "tts_error", count: 1, model: null, status: null }] }),
+    });
+
+    expect(bandItems(page)).toEqual(["音声合成の失敗1 回連続"]);
+  });
+
+  it("active が空の hud.degraded で、帯を隠して項目を消す (回復と失効)", async () => {
+    const page = runStatusScript(await fetchStatusHtml());
+    page.sockets[0].onmessage({ data: JSON.stringify(HUD_DEGRADED) });
+    expect(page.element("degraded-band").hidden).toBe(false);
+
+    page.sockets[0].onmessage({ data: JSON.stringify({ type: "hud.degraded", active: [] }) });
+
+    expect(page.element("degraded-band").hidden).toBe(true);
+    expect(bandItems(page)).toEqual([]);
+  });
+
+  it("hud.degraded は毎回、前の描画を置き換える (項目を積み上げない)", async () => {
+    const page = runStatusScript(await fetchStatusHtml());
+    page.sockets[0].onmessage({ data: JSON.stringify(HUD_DEGRADED) });
+
+    page.sockets[0].onmessage({
+      data: JSON.stringify({ type: "hud.degraded", active: [{ kind: "refusal", count: 1, model: "gpt-5.4-mini", status: null }] }),
+    });
+
+    expect(bandItems(page)).toEqual(["応答の拒否1 回連続gpt-5.4-mini"]);
+    expect(page.element("degraded-band").hidden).toBe(false);
+  });
+
+  // 値は L2 の失敗に由来する。タグに見える文字列も、書かれたとおりの文字列として出す。
+  it("本文を HTML として解釈しない (= kind・モデルにタグが入っていても、文字列のまま)", async () => {
+    const page = runStatusScript(await fetchStatusHtml());
+    const writesAfterLoad = page.dom.innerHtmlWrites.length;
+    const tag = "<img src=x onerror=alert(1)>";
+
+    page.sockets[0].onmessage({
+      data: JSON.stringify({ type: "hud.degraded", active: [{ kind: tag, count: 2, model: "<script>alert(1)</script>", status: 503 }] }),
+    });
+
+    expect(bandItems(page)).toEqual([`${tag}2 回連続<script>alert(1)</script>HTTP 503`]);
+    // 帯の描画では innerHTML を使わない (使えば、代入された文字列が HTML として解釈される)
+    expect(page.dom.innerHtmlWrites.length).toBe(writesAfterLoad);
+    expect(page.dom.innerHtmlWrites.join("")).not.toContain("<img");
+  });
+
+  it("Object のプロトタイプの名前 (constructor など) を kind に使われても、名前の代わりに kind を出す", async () => {
+    const page = runStatusScript(await fetchStatusHtml());
+
+    page.sockets[0].onmessage({
+      data: JSON.stringify({
+        type: "hud.degraded",
+        active: [
+          { kind: "constructor", count: 1, model: null, status: null },
+          { kind: "__proto__", count: 1, model: null, status: null },
+        ],
+      }),
+    });
+
+    expect(bandItems(page)).toEqual(["constructor1 回連続", "__proto__1 回連続"]);
+  });
+
+  it("壊れた active や項目があっても落ちず、読める項目だけを描く", async () => {
+    const page = runStatusScript(await fetchStatusHtml());
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    page.sockets[0].onmessage({
+      data: JSON.stringify({
+        type: "hud.degraded",
+        active: [null, 5, {}, { kind: 3 }, { kind: "tts_error", count: "x", model: 7, status: 1.5 }],
+      }),
+    });
+    expect(bandItems(page)).toEqual(["音声合成の失敗"]);
+
+    // active が配列でなければ、帯は隠れる
+    page.sockets[0].onmessage({ data: JSON.stringify({ type: "hud.degraded", active: "tts_error" }) });
+    expect(bandItems(page)).toEqual([]);
+    expect(page.element("degraded-band").hidden).toBe(true);
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  // 帯を足しても、今までのキャラの状態カードの更新は変わらない。
+  it("character.status.update のカード更新は、帯の追加のあとも動き、hud.degraded はカードを変えない", async () => {
+    const page = runStatusScript(await fetchStatusHtml());
+
+    page.sockets[0].onmessage({ data: JSON.stringify(HUD_DEGRADED) });
+    expect(page.element("card-mimi").className).toBe("card status-ready");
+
+    page.sockets[0].onmessage({
+      data: JSON.stringify({
+        type: "character.status.update",
+        payload: { character: "mimi", status: "thinking", metadata: null },
+      }),
+    });
+
+    expect(page.element("card-mimi").className).toBe("card status-thinking");
+    expect(page.element("card-mimi").querySelector(".status-badge").textContent).toBe("THINKING");
+    // カードの更新は、帯を変えない
+    expect(bandItems(page)).toHaveLength(2);
+  });
+
+  it("切断と再接続は、帯をそのままにする (再接続の直後に届く hud.degraded が、最新の状態に置き換える)", async () => {
+    const page = runStatusScript(await fetchStatusHtml());
+    page.sockets[0].onmessage({ data: JSON.stringify(HUD_DEGRADED) });
+
+    page.sockets[0].onclose();
+    expect(bandItems(page)).toHaveLength(2);
+
+    page.timers[0]();
+    expect(page.sockets).toHaveLength(2);
+    // V2 が再起動して状態が空に戻っていれば、接続直後の 1 通 (空の active) で帯が消える
+    page.sockets[1].onmessage({ data: JSON.stringify({ type: "hud.degraded", active: [] }) });
+    expect(page.element("degraded-band").hidden).toBe(true);
+  });
+});
+
+// 配信の画面に映るページ。劣化は開発者だけが /status で見るもので、ここへは何も出さない。
+describe("GET /bubble/* (劣化を描かない)", () => {
+  const BUBBLE_PATHS = ["/bubble/status/mimi", "/bubble/raisehand/chisame", "/bubble/content"];
+
+  // 各モードで、そのモードが描く bubble.update。hud.degraded が何も描かないことの対照として使う。
+  const CONTROL_UPDATES: Record<string, object> = {
+    "/bubble/status/mimi": {
+      type: "bubble.update",
+      trace_id: "t-1",
+      payload: { character: "mimi", category: "speech_status", step: "thinking", text: "考え中" },
+    },
+    "/bubble/raisehand/chisame": {
+      type: "bubble.update",
+      trace_id: "t-1",
+      payload: { character: "chisame", category: "raisehand", step: "handraise", text: "挙手" },
+    },
+    "/bubble/content": {
+      type: "bubble.update",
+      trace_id: "t-1",
+      payload: { character: "mimi", category: "speech_content", step: "speaking", text: "発話" },
+    },
+  };
+
+  it.each(BUBBLE_PATHS)("%s は hud.degraded を受けても何も描かず、エラーも出さない", async (path) => {
+    const html = await (await fetch(`${baseUrl}${path}`)).text();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { dom, sockets, timers } = runBubbleScript(html, path);
+    const area = dom.querySelector(".bubble-area");
+
+    sockets[0].onmessage({ data: JSON.stringify(HUD_DEGRADED) });
+
+    expect(area.classes.size).toBe(0);
+    expect(dom.querySelector(".bubble-character").textContent).toBe("");
+    expect(dom.querySelector(".bubble-text").textContent).toBe("");
+    expect(dom.querySelector(".bubble-step").textContent).toBe("");
+    expect(timers).toEqual([]);
+    expect(error).not.toHaveBeenCalled();
+    // 「知らない mode」の警告は出ない (出るなら、hud.degraded を bubble として扱い始めている)
+    expect(warn).not.toHaveBeenCalled();
+
+    // 対照: このモードが描く bubble.update なら、同じ経路で描かれる (= 上の無表示は、受信が死んでいたからではない)
+    sockets[0].onmessage({ data: JSON.stringify(CONTROL_UPDATES[path]) });
+    expect(area.classes.has("visible")).toBe(true);
+
+    error.mockRestore();
+    warn.mockRestore();
+  });
+
+  it("hud.degraded を、payload がなくても落とさない (Event Envelope ではないため payload を持たない)", async () => {
+    const html = await (await fetch(`${baseUrl}/bubble/status/mimi`)).text();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { sockets } = runBubbleScript(html, "/bubble/status/mimi");
+
+    sockets[0].onmessage({ data: JSON.stringify({ type: "hud.degraded", active: [] }) });
+    sockets[0].onmessage({ data: JSON.stringify({ type: "hud.degraded" }) });
+
+    expect(error).not.toHaveBeenCalled();
+    error.mockRestore();
+  });
 });

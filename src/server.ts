@@ -7,6 +7,8 @@
  * - GET /health  → 読んでいるストリーム、Redis の接続、Consumer ループの生死と読み取りの鮮度、
  *                  WebSocket の接続数 (起動の点検が読む)
  * - Redis Streams Consumer: tts.done を購読 → hud.caption を生成・publish
+ * - system.degraded (L2 の失敗の知らせ) を種類ごとの状態にまとめ、hud.degraded として /ws の全員へ配る
+ *   (描くのは /status の赤い帯だけ。OBS に映る /bubble/* と / は無視する)
  */
 
 import "dotenv/config";
@@ -15,10 +17,16 @@ import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { WebSocketServer, WebSocket as WSClient } from "ws";
 import {
+  DEGRADED_KINDS,
   buildHudCaption,
   buildHudCaptionFromBubble,
+  buildHudDegraded,
   normalizeBubbleCategory,
+  parseDegradedPayload,
+  type DegradedItem,
+  type DegradedKind,
   type EventEnvelope,
+  type HudDegradedMessage,
 } from "./events.js";
 import { createBusClient, ensureConsumerGroup, publishEvent, type RedisClient } from "./bus.js";
 
@@ -123,6 +131,8 @@ wss.on("connection", (ws, req) => {
   ws.on("pong", () => awaitingPong.delete(ws));
   ws.on("close", () => wsClients.delete(ws));
   ws.on("error", () => wsClients.delete(ws));
+  // 接続した直後に、今の劣化の状態を 1 通送る (ページの再読込と、V2 の再起動後の再接続で帯を合わせるため)。
+  sendDegradedSnapshot(ws);
 });
 
 /** /health が返す WebSocket クライアントの数。 */
@@ -174,8 +184,13 @@ export function sweepWsClients(): void {
   }
 }
 
-export function broadcast(caption: EventEnvelope): void {
-  const data = JSON.stringify(caption);
+/**
+ * /ws につながっている全員へ、1 通を同報する。
+ *
+ * @param message Event Envelope (字幕・吹き出し・状態) か、V2 → ブラウザだけの hud.degraded
+ */
+export function broadcast(message: EventEnvelope | HudDegradedMessage): void {
+  const data = JSON.stringify(message);
   // WebSocket 経路 (= Phase 0.5-L 唯一の broadcast 経路)。 readyState ガード +
   // send try/catch で broadcast 中の close race を防衛、CLOSING/CLOSED は skip +
   // 例外時は wsClients から削除して loop 続行。
@@ -186,6 +201,108 @@ export function broadcast(caption: EventEnvelope): void {
     } catch {
       wsClients.delete(ws);
     }
+  }
+}
+
+// ── 劣化の帯 (system.degraded → hud.degraded) ────────────────────
+
+/**
+ * 更新がこの時間なければ、その kind を帯から外す (ミリ秒)。
+ * WHY: L2 は続いている kind を 60 秒ごとに送り直す。L2 が止まった (落ちた、回復の 0 を送れなかった) あとも
+ *      赤い帯が残り続けないよう、送り直し 3 回分を待って消す。
+ */
+const DEGRADED_EXPIRE_MS = 180_000;
+
+/** 失効を確かめる間隔 (ミリ秒)。main() が sweepDegraded をこの間隔で呼ぶ。 */
+const DEGRADED_SWEEP_MS = 5_000;
+
+/** kind ごとの最新の状態と、最後に受けた時刻 (performance.now())。 */
+const degradedState = new Map<DegradedKind, { item: DegradedItem; seenAt: number }>();
+
+// 最後に /ws へ配った active (JSON)。変わっていないものを配り直さないために持つ。
+// WHY: L2 は続いている間も 60 秒ごとに同じ内容を送り直す。そのたびに全員へ配ると、画面の描き直しが無駄に走る。
+let lastDegradedJson = JSON.stringify([] satisfies DegradedItem[]);
+
+/**
+ * 今続いている劣化の一覧を、kind の許可リストの順に返す (失効したものは含めない)。
+ *
+ * WHY: 並びを到着順にしないのは、同じ状態なら同じ並びで描くため (帯の中で項目が入れ替わらない)。
+ *
+ * @param now 時刻 (performance.now())。テストが時計を差し替えられるよう引数にしている
+ */
+export function activeDegraded(now: number = performance.now()): DegradedItem[] {
+  const active: DegradedItem[] = [];
+  for (const kind of DEGRADED_KINDS) {
+    const entry = degradedState.get(kind);
+    // ちょうど 180 秒は残す。180 秒を超えて更新がなければ消す。
+    if (entry && now - entry.seenAt <= DEGRADED_EXPIRE_MS) active.push(entry.item);
+  }
+  return active;
+}
+
+/** 失効した kind を状態から外す。 */
+function pruneExpiredDegraded(now: number): void {
+  for (const [kind, entry] of degradedState) {
+    if (now - entry.seenAt > DEGRADED_EXPIRE_MS) degradedState.delete(kind);
+  }
+}
+
+/** 前に配った一覧と変わっていれば、/ws の全員へ hud.degraded を配る。 */
+function broadcastDegradedIfChanged(now: number): void {
+  const active = activeDegraded(now);
+  const json = JSON.stringify(active);
+  if (json === lastDegradedJson) return;
+  lastDegradedJson = json;
+  broadcast(buildHudDegraded(active));
+}
+
+/**
+ * 検査を通した system.degraded を 1 件、状態へ反映する。
+ *
+ * count が 0 なら回復としてその kind を外し、1 以上なら最新の値に置き換えて、受けた時刻を更新する。
+ * 一覧が変わったときだけ、/ws の全員へ hud.degraded を配る。
+ *
+ * テストが任意の状態を作れるよう export している。
+ *
+ * @param item parseDegradedPayload を通した値
+ * @param now 時刻 (performance.now())。テストが時計を差し替えられるよう引数にしている
+ */
+export function applyDegraded(item: DegradedItem, now: number = performance.now()): void {
+  pruneExpiredDegraded(now);
+  if (item.count === 0) {
+    degradedState.delete(item.kind);
+  } else {
+    degradedState.set(item.kind, { item, seenAt: now });
+  }
+  broadcastDegradedIfChanged(now);
+}
+
+/**
+ * 更新が 180 秒ない kind を外し、変わっていれば /ws の全員へ配る。
+ *
+ * main() がタイマーで DEGRADED_SWEEP_MS ごとに呼ぶ。テストが時間に頼らず失効を進められるよう export している。
+ *
+ * @param now 時刻 (performance.now())
+ */
+export function sweepDegraded(now: number = performance.now()): void {
+  pruneExpiredDegraded(now);
+  broadcastDegradedIfChanged(now);
+}
+
+/**
+ * つないできた相手へ、今の劣化の状態を 1 通だけ送る (状態がなければ空の active)。
+ *
+ * WHY: 帯は変わったときにしか配らないので、後から開いた相手は次の変化まで、今の状態を知らない。
+ *      空の active も送るのは、V2 を再起動して状態が空に戻ったとき、再接続したページに前の帯を残さないため。
+ *      送れない相手 (つないだ直後に閉じた、など) は、close / error / 生存確認が一覧から外すので、ここでは触らない。
+ */
+function sendDegradedSnapshot(ws: WSClient): void {
+  if (ws.readyState !== WSClient.OPEN) return;
+  try {
+    ws.send(JSON.stringify(buildHudDegraded(activeDegraded())));
+  } catch {
+    // 一覧から外さない。この 1 通は、送れなかっただけでは接続が死んだ証拠にならない (つないだ直後に閉じた、など)。
+    // 外す役目は close / error イベントと生存確認 (sweepWsClients) が持っている。
   }
 }
 
@@ -307,12 +424,22 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** buildOutbound の結果。字幕、そのまま流す event、劣化の状態への反映は、どれも無いことがある。 */
+interface Outbound {
+  /** publish して /ws へも流す字幕。 */
+  caption?: EventEnvelope;
+  /** /ws へそのまま流す event。 */
+  raw?: EventEnvelope;
+  /** 帯の状態へ反映する、検査を通した system.degraded。Redis へは publish しない。 */
+  degraded?: DegradedItem;
+}
+
 /**
- * event から、publish する字幕と、そのまま流す event を作る。
+ * event から、publish する字幕と、そのまま流す event と、帯の状態へ反映する値を作る。
  *
  * @throws 字幕を作れないとき (スキーマ検証の失敗など)
  */
-function buildOutbound(event: EventEnvelope): { caption?: EventEnvelope; raw?: EventEnvelope } {
+function buildOutbound(event: EventEnvelope): Outbound {
   if (event.type === "tts.done") {
     // G-6: buildHudCaption 内でスキーマ検証済み
     return { caption: buildHudCaption(event) };
@@ -338,6 +465,18 @@ function buildOutbound(event: EventEnvelope): { caption?: EventEnvelope; raw?: E
     return { raw: event };
   }
 
+  // L2 の失敗の知らせ (LLM / TTS / OBS など)。字幕も素通しも作らず、/status の帯の状態へ反映する値だけを返す。
+  // 契約の外の payload (知らない kind、読めない count など) は捨てる。
+  // WHY: 値はログに出さない。payload に例外の本文などが混ざっていても、V2 の窓へ写さないため。
+  if (event.type === "system.degraded") {
+    const degraded = parseDegradedPayload(event.payload);
+    if (!degraded) {
+      console.warn("[v2] system.degraded の payload が契約の外です。捨てます (値は出しません)");
+      return {};
+    }
+    return { degraded };
+  }
+
   return {};
 }
 
@@ -346,6 +485,7 @@ function buildOutbound(event: EventEnvelope): { caption?: EventEnvelope; raw?: E
  *
  * - 直しようがないもの (event の欠落、JSON 不正、オブジェクトでない JSON、字幕を作れない) は、ログを出して ack する
  * - 自分が出した hud.caption と、古い event は ack だけにする
+ * - system.degraded は帯の状態へ反映して ack する (字幕は作らず、Redis へも publish しない)
  * - publish と ack の失敗 (Redis が切れた) は ack せずに投げる。つなぎ直した後、自分の PEL から読み直して
  *   作り直す (G-5: publish に成功してから ack する)
  *
@@ -386,7 +526,7 @@ async function processMessage(
     return;
   }
 
-  let outbound: { caption?: EventEnvelope; raw?: EventEnvelope };
+  let outbound: Outbound;
   try {
     outbound = buildOutbound(event);
   } catch (err) {
@@ -395,6 +535,11 @@ async function processMessage(
     return;
   }
 
+  // 帯の状態へ反映する。字幕と違い Redis へは publish せず、変わったときだけ /ws へ配る。
+  // 同じ event をつなぎ直した後に読み直しても、最新の値で置き換わるだけで結果は変わらない。
+  if (outbound.degraded) {
+    applyDegraded(outbound.degraded);
+  }
   if (outbound.caption) {
     const caption = outbound.caption;
     await redisCall(() => publishEvent(pubClient, caption, options.streamKey));
@@ -786,6 +931,8 @@ async function main(): Promise<void> {
   });
   // unref: このタイマーだけが残ってプロセスの終了を止めないようにする。
   setInterval(sweepWsClients, WS_HEARTBEAT_MS).unref();
+  // 劣化の帯の失効 (180 秒更新がない kind を外す)。L2 が止まっても、赤い帯が残り続けないようにする。
+  setInterval(sweepDegraded, DEGRADED_SWEEP_MS).unref();
 
   if (!REDIS_URL) {
     console.warn("[v2] REDIS_URL が未設定のため Redis Consumer を無効化します");

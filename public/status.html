@@ -43,6 +43,49 @@
     #conn-status.connected    { color: #4fc44f; }
     #conn-status.disconnected { color: #e44; }
 
+    /* ── 劣化の帯 (ページ最上部の赤い帯) ─────────────
+       L2 が LLM / TTS / OBS の失敗を数えて送る system.degraded を、V2 が hud.degraded にまとめて配る。
+       WHY: 配信中に「何が、何回続いているか」を開発者が一目で見るための帯。失敗がなければ隠す。
+            このページ (/status) にだけ置く。OBS に映る /bubble/* と / には出さない。 */
+    #degraded-band {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 16px;
+      /* body の padding を打ち消してページの上端いっぱいに広げる。右は、固定の #conn-status の幅だけ空ける */
+      margin: -24px -24px 20px;
+      padding: 12px 232px 12px 24px;
+      background: #8b1a1a;
+      border-bottom: 2px solid #e44;
+      color: #fff;
+    }
+    /* WHY: display: flex が hidden 属性の display: none に勝つので、隠すときは明示する */
+    #degraded-band[hidden] { display: none; }
+    .degraded-title { font-size: 16px; letter-spacing: 0.05em; }
+    #degraded-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      list-style: none;
+    }
+    .degraded-item {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 8px;
+      padding: 2px 12px;
+      border-radius: 12px;
+      background: rgba(0, 0, 0, 0.3);
+      font-size: 14px;
+    }
+    .degraded-kind  { font-weight: bold; }
+    .degraded-count { color: #fcc; }
+    .degraded-model,
+    .degraded-status {
+      color: #fdd;
+      font-family: "HackGen", "BIZ UDPGothic", monospace;
+      font-size: 13px;
+    }
+
     /* ── キャラクターカード grid ──────────────── */
     #cards {
       display: grid;
@@ -149,6 +192,12 @@
 </head>
 <body>
 
+  <!-- 劣化の帯: 失敗が続いている間だけ出る (描画は下の script の renderDegraded) -->
+  <div id="degraded-band" role="status" aria-live="polite" hidden>
+    <strong class="degraded-title">⚠ 劣化中</strong>
+    <ul id="degraded-list"></ul>
+  </div>
+
   <h1>🌊 A.I.byss Character Status</h1>
   <p class="subtitle">Phase 0.5-B-α: Real-time character internal state dashboard</p>
 
@@ -174,6 +223,8 @@
     // ── DOM 構築 ────────────────────────────
     const cardsEl = document.getElementById("cards");
     const connEl = document.getElementById("conn-status");
+    const degradedBandEl = document.getElementById("degraded-band");
+    const degradedListEl = document.getElementById("degraded-list");
 
     function buildCard(char) {
       const card = document.createElement("div");
@@ -259,6 +310,61 @@
       characterStates.set(slug, { status, metadata });
     }
 
+    // ── 劣化の帯 (= V2 が system.degraded をまとめて配る hud.degraded を描く) ─────
+    // kind ごとの短い名前。L2 の劣化の種類と V2 の events.ts (DEGRADED_KINDS) と同じ 10 種で、
+    // 食い違うと status.test.ts が赤くなる。知らない kind は、名前の代わりに kind をそのまま出す。
+    const DEGRADED_LABELS = {
+      router_none:      "ルーターの判定失敗",
+      filler_none:      "つなぎ台詞の生成失敗",
+      agent_fallback:   "Agent の代替応答",
+      collab_error:     "協働の失敗",
+      empty_response:   "空の応答",
+      refusal:          "応答の拒否",
+      tts_error:        "音声合成の失敗",
+      pipeline_error:   "Pipeline 失敗",
+      publish_fail:     "イベント送信の失敗",
+      obs_disconnected: "OBS 未接続",
+    };
+
+    /** 帯の 1 項目の中の 1 つの部品 (kind / 回数 / モデル / status)。値は textContent で入れる。 */
+    function degradedPart(className, text) {
+      const span = document.createElement("span");
+      span.className = className;
+      span.textContent = text;
+      return span;
+    }
+
+    /**
+     * hud.degraded の active (= 今続いている劣化の全体) で、帯を描き直す。空なら帯を隠す。
+     *
+     * WHY: 値は L2 の失敗に由来し、モデル名などの文字列を含む。innerHTML は使わず、textContent で入れて
+     *      HTML として解釈させない (escapeHtml を通さなくても、書かれたとおりの文字列として出る)。
+     *      差分で更新せず毎回全体で描くのは、V2 が変わるたびに全体を配るため (取りこぼしても次で揃う)。
+     */
+    function renderDegraded(active) {
+      // textContent = "" は、前の描画の子要素を全部消す
+      degradedListEl.textContent = "";
+      for (const item of Array.isArray(active) ? active : []) {
+        if (!item || typeof item.kind !== "string") continue;
+        const li = document.createElement("li");
+        li.className = "degraded-item";
+        // Object.hasOwn: "constructor" などの名前が、プロトタイプの値を拾わないように
+        const label = Object.hasOwn(DEGRADED_LABELS, item.kind) ? DEGRADED_LABELS[item.kind] : item.kind;
+        li.append(degradedPart("degraded-kind", label));
+        if (Number.isInteger(item.count)) {
+          li.append(degradedPart("degraded-count", `${item.count} 回連続`));
+        }
+        if (typeof item.model === "string" && item.model) {
+          li.append(degradedPart("degraded-model", item.model));
+        }
+        if (Number.isInteger(item.status)) {
+          li.append(degradedPart("degraded-status", `HTTP ${item.status}`));
+        }
+        degradedListEl.append(li);
+      }
+      degradedBandEl.hidden = degradedListEl.children.length === 0;
+    }
+
     // ── WebSocket 接続 (= Phase 0.5-L、per-origin 接続上限 6 突破用) ─────────────
     // bubble.html (= 8 sources) と合算で 9 connections になり SSE では Chromium
     // 上限 6 を超える。WebSocket は per-origin 255 まで使えるため余裕で全部対応。
@@ -276,6 +382,11 @@
         try {
           // WebSocket message は SSE と違い `data: ` framing なしの素 JSON 文字列
           const ev = JSON.parse(msg.data);
+          // hud.degraded: V2 が配る劣化の一覧 (= 毎回、今続いている全体。空なら帯を消す)
+          if (ev.type === "hud.degraded") {
+            renderDegraded(ev.active);
+            return;
+          }
           // character.status.update event のみ処理 (= 他 event type は無視)
           if (ev.type !== "character.status.update") return;
           const p = ev.payload || {};
