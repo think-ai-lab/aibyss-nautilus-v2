@@ -263,7 +263,7 @@ uv run python -m lab_lounge.run_once --stream-id $SID
 pnpm test
 ```
 
-Redis 接続不要。全テストはモックベース。手元の `.env` は開かない（`vitest.config.ts` で `envDir` と `DOTENV_CONFIG_PATH` を `.env` のない場所へ向けている）。
+Redis がなくても流せる（実の Redis を使う `bus.integration` は、`REDIS_TEST_URL` がないと skip する）。手元の `.env` は開かない（`vitest.config.ts` で `envDir` と `DOTENV_CONFIG_PATH` を `.env` のない場所へ向けている）。
 
 `run-scripts.test.ts` だけは本物の PowerShell を使う。Windows で pwsh 7.5 以上があるときに流し、それ以外は skip する。スクリプトを一時ディレクトリへ写し、ダミーの `.env` と記録するだけの偽の `pnpm.cmd` を置いて流すので、手元の `.env` は読まず、サービスも起動しない。
 
