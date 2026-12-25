@@ -4,13 +4,13 @@ A.I.byss Suite の **観測器（HUD）**。HUD サーバ + OBS オーバーレ�
 `tts.done` / `bubble.update` / `character.status.update` を Redis Streams から購読し、
 ブラウザ (WebSocket) へリアルタイムに字幕・吹き出し・キャラクター状態を broadcast する。
 `tts.done` からは `hud.caption` を生成して Redis に publish し直し、C2 にも残る。
-L2 が LLM・TTS・OBS などの失敗を数えて送る `system.degraded` は、開発者向けの `/status` に赤い帯で出す（OBS に映るページには出さない）。
+L2 が LLM・TTS・OBS などの失敗を数えて送る `system.degraded` は、開発者向けの `/status` に赤い帯で出す。声の道の不調（`voice_*` の 3 種）だけは、OBS に映る当たるキャラの status の吹き出しにも赤く出す。
 
 > 深海の潮流（配信の流れ）を読み、配信者がコンテンツに集中できるよう支える観測器。
 
 関連リポジトリ: [L2 = aibyss-lab-lounge](https://github.com/think-ai-lab/aibyss-lab-lounge)（会話ランタイム / 発行元）・[C2 = aibyss-coral-chronicle](https://github.com/think-ai-lab/aibyss-coral-chronicle)（歴史書 / RAG）・[aibyss-workspace](https://github.com/think-ai-lab/aibyss-workspace)（港 / 共通スキーマ）。
 
-> **テスト**: 383 件 (= bus + events + events.bubble + events.degraded + status + bubble + server.routes + server.ws + server.wiring + run-scripts + bus.integration)。bus.integration の 8 件は、テスト専用の Redis（aibyss-workspace の compose の `redis-test`、127.0.0.1:16379）を使い、`REDIS_TEST_URL` がないと skip する（aibyss-workspace の `scripts/check-all.ps1` が起動から片付けまでを行う）
+> **テスト**: 433 件 (= bus + events + events.bubble + events.degraded + status + bubble + server.routes + server.ws + server.wiring + run-scripts + bus.integration)。bus.integration の 8 件は、テスト専用の Redis（aibyss-workspace の compose の `redis-test`、127.0.0.1:16379）を使い、`REDIS_TEST_URL` がないと skip する（aibyss-workspace の `scripts/check-all.ps1` が起動から片付けまでを行う）
 > **実装状況** (2026-05-25):
 > - Phase 0.5-B-α — `/status` キャラクター状態 dashboard (= mimi/chisame/sakura/octamaid/ruka の READY/THINKING/TOOL_CALLING/RAISEHAND/TALKING を card 表示)
 > - Phase 0.5-E — bubble 3 系統分離 (raisehand / speech_status / speech_content category)
@@ -18,7 +18,8 @@ L2 が LLM・TTS・OBS などの失敗を数えて送る `system.degraded` は�
 > - Phase 0.5-H-5/H-7 — `Cache-Control: no-store` + V2 起動時刻注入 (= OBS CEF cache 問題対策)
 > - Phase 0.5-K — approval / status hide / pose neutral / done event の 5 段階 UX 改善
 > - Phase 0.5-L — SSE → WebSocket 移行 (= Chromium per-origin 接続上限 6 突破、WS 上限 255)
-> - 劣化の赤い帯 — L2 の `system.degraded` を種類ごとにまとめ、`/status` の赤い帯にだけ出す (= [確かめ方](#劣化の赤い帯を確かめるstatus))
+> - 劣化の赤い帯 — L2 の `system.degraded` を種類ごとにまとめ、`/status` の赤い帯に出す (= [確かめ方](#劣化の赤い帯を確かめるstatus))
+> - 声の不調の吹き出し — 声の 3 種は、当たるキャラの status の吹き出しにも出す (= [声の不調の吹き出し](#声の不調の吹き出しbubblestatus))
 
 ### HUD エンドポイント
 
@@ -29,7 +30,7 @@ L2 が LLM・TTS・OBS などの失敗を数えて送る `system.degraded` は�
 | `http://127.0.0.1:3200/ws` | WebSocket endpoint (= 全 bubble + status が接続) | (= 直接アクセス不要) |
 | `http://127.0.0.1:3200/health` | サーバの状態 (= [読み方](#サーバの状態を確かめるhealth)) | (= OBS には置かない) |
 | `http://127.0.0.1:3200/bubble/raisehand/{mimi,chisame,sakura}` | キャラ別挙手 bubble (= 3 sources) | 300×200 (= 立ち絵隣) |
-| `http://127.0.0.1:3200/bubble/status/{mimi,chisame,sakura,octamaid}` | キャラ別状態遷移 bubble (= 4 sources、thinking/answering/done) | 300×200 (= 立ち絵隣) |
+| `http://127.0.0.1:3200/bubble/status/{mimi,chisame,sakura,octamaid}` | キャラ別状態遷移 bubble (= 4 sources、thinking/answering/done と声の不調) | 300×200 (= 立ち絵隣) |
 | `http://127.0.0.1:3200/bubble/content` | 全キャラ共用発話テロップ (= 1 source、画面下端帯) | 2400×400〜600 |
 
 **OBS browser source 合計 8 個** (= raisehand 3 + status 4 + content 1)。 各 source は WebSocket
@@ -147,7 +148,7 @@ curl -s -w "\n%{http_code}\n" http://127.0.0.1:3200/health
 
 ### 劣化の赤い帯を確かめる（`/status`）
 
-L2 は LLM・TTS・OBS などの失敗を種類ごとに数え、続いている間だけ `system.degraded` を Redis へ送る。V2 はそれを種類ごとの最新の状態にまとめ、開発者向けの `/status` の上部に赤い帯で出す。配信の画面に映る `/bubble/*` と `/` には出さない（`hud.degraded` を、知らない type として無視する）。
+L2 は LLM・TTS・OBS などの失敗を種類ごとに数え、続いている間だけ `system.degraded` を Redis へ送る。V2 はそれを種類ごとの最新の状態にまとめ、開発者向けの `/status` の上部に赤い帯で出す。配信の画面に映るページへ出すのは声の 3 種だけで、当たるキャラの `/bubble/status/*` に限る（[声の不調の吹き出し](#声の不調の吹き出しbubblestatus)）。ほかの種類は `/bubble/*` に出さず、`/` はどの種類も出さない。
 
 ```
 ⚠ 劣化中  [ルーターの判定失敗 3 回連続 claude-haiku-4-5 HTTP 429]  [OBS 未接続 12 回連続]
@@ -157,9 +158,9 @@ L2 は LLM・TTS・OBS などの失敗を種類ごとに数え、続いている
 
 | 項目 | 意味 | V2 の検査 |
 |------|------|-----------|
-| `kind` | 失敗の種類（下の 10 種） | 許可リストにない kind は捨てる |
+| `kind` | 失敗の種類（下の 13 種） | 許可リストにない kind は捨てる |
 | `count` | 連続の回数。**0 は回復** | 0 以上の整数でなければ捨てる |
-| `model` | 失敗したモデルの ID、または `null` | 英数字と `. - _ : /` だけ、64 字まで。外れたら `null` にして続ける |
+| `model` | 失敗したモデルの ID、または `null`（声の 3 種では、道や声のキー） | 英数字と `. - _ : /` だけ、64 字まで。外れたら `null` にして続ける |
 | `status` | HTTP status、または `null` | 100〜599 の整数でなければ `null` にして続ける |
 
 | kind | 帯の名前 | 意味 |
@@ -170,16 +171,35 @@ L2 は LLM・TTS・OBS などの失敗を種類ごとに数え、続いている
 | `collab_error` | 協働の失敗 | 別のキャラへの問いかけ（`ask_character`）が失敗した |
 | `empty_response` | 空の応答 | LLM の応答の本文が空だった |
 | `refusal` | 応答の拒否 | モデルが回答を拒否した |
-| `tts_error` | 音声合成の失敗 | 音声合成（TTS）が失敗した |
+| `tts_error` | 音声合成の失敗 | 音声合成（TTS）が失敗した（声の 3 種を送る L2 では、その 3 種で見張らない声だけ） |
 | `pipeline_error` | Pipeline 失敗 | 1 ターンの処理が最後まで通らなかった |
 | `publish_fail` | イベント送信の失敗 | Redis へのイベントの送信が失敗した |
 | `obs_disconnected` | OBS 未接続 | OBS（立ち絵）へ繋がっていない |
+| `voice_studio_down` | スタジオのマイク：不調 | スタジオのマイク（irodori で作る声）の道が不調 |
+| `voice_sender_down` | オクタメイド 送り出し：不調 | オクタメイドの送り出し（VOICEVOX）の道が不調 |
+| `voice_studio_missed` | スタジオのマイク：ちさめさんの声を拾えず | 一人の声だけ作れない。`model` の声のキー（例 `chisame`）から名前を出し、表にないキーなら「スタジオのマイク：声を拾えず」 |
+
+声の 3 種では、帯に `model` を出さない。
 
 - **種類ごとの最新の状態**: V2 は kind ごとに最新の `count` / `model` / `status` だけを持つ。`count` が 0 の知らせ（回復）を受けると、その kind を帯から外す。
 - **180 秒の失効**: 続いている間、L2 は同じ kind を 60 秒ごとに送り直す。180 秒（送り直し 3 回分）更新がなければ、V2 が帯から外す。L2 が止まったり回復の知らせを送れなかったりしても、赤い帯が残り続けない。確認は 5 秒ごとなので、実際に消えるのは 180〜185 秒後。
 - **配り方**: 一覧が変わったときだけ、`/ws` の全員へ `{"type":"hud.degraded","active":[{"kind":"router_none","count":3,"model":"claude-haiku-4-5","status":429}]}` を送る。`hud.degraded` は V2 からブラウザへだけ流れる。Event Envelope ではなく、Redis にも流れない。`active` は毎回、今続いている全体で、kind の許可リストの順に並ぶ。
 - **ページを開き直したとき**: `/ws` へ繋いだ直後にも、今の状態を 1 通送る（劣化がなければ空の `active`）。ページを再読込しても、V2 を再起動して繋ぎ直しても、帯は今の状態に揃う。V2 を再起動すると状態は空に戻り、続いている種類は L2 が 60 秒以内に送り直す。
 - **古い知らせ**: `ts` が `V2_STALE_EVENT_SEC`（既定 60 秒）より古い知らせは使わない。
+
+#### 声の不調の吹き出し（`/bubble/status/*`）
+
+声の 3 種の帯があるあいだ、当たるキャラの status の吹き出しは、赤い背景で名前と次の文言を出し続ける。見ている人には、事故ではなくマイクの不調として伝わる。
+
+| キャラ | 当たる帯 | 文言 |
+|--------|----------|------|
+| オクタメイド | `voice_sender_down` | 送り出し：不調 |
+| ミミ様・ちさめさん・さくらさん | `voice_studio_down` | スタジオのマイク：不調 |
+| ミミ様・ちさめさん・さくらさん | `voice_studio_missed`（`model` が自分の声のキー） | スタジオのマイク：声を拾えず |
+
+- 赤い表示は、30 秒の安全弁でも、`done` や発話開始の合図でも消えない。帯から外れたときに消える（外れ方は上の「`count` 0」と「180 秒の失効」）。消えたあとの表示は、次の合図で新しく出る。
+- V2 との接続が切れている間は、赤いまま残る。つなぎ直すと、直後の 1 通で今の状態に揃う。
+- アルカは吹き出しがないので、`/status` の帯とカードだけに出る。
 
 帯が出ない・消えないときは、次を確かめる。
 
@@ -261,7 +281,7 @@ flowchart TD
     H2 --> WSB
     H3 --> WSB
     H4 --> WSB
-    WSB --> BH["public/bubble.html<br/>（8 sources、URL pathname で mode + character 判定。hud.degraded は無視）"]
+    WSB --> BH["public/bubble.html<br/>（8 sources、URL pathname で mode + character 判定。hud.degraded は status mode が声の不調だけを出す）"]
     WSB --> SH["public/status.html<br/>（/status dashboard、全キャラ状態 card + 劣化の赤い帯）"]
     WSB --> IH["public/index.html<br/>（開発用、字幕 + event ログ。hud.degraded は無視）"]
 ```

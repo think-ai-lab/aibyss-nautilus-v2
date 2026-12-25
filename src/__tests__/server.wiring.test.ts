@@ -487,6 +487,23 @@ describe("system.degraded の配線 (redis だけ偽物)", () => {
     ]);
   });
 
+  it("声の不調の 3 種も、model (道や声のキー) を付けて届く", async () => {
+    const { messages } = await startHud();
+
+    await feed([
+      degradedEvent({ kind: "voice_studio_missed", count: 1, model: "chisame", status: null }),
+      degradedEvent({ kind: "voice_sender_down", count: 2, model: "voicevox", status: 500 }),
+      degradedEvent({ kind: "voice_studio_down", count: 1, model: "irodori_vd", status: null }),
+    ]);
+    await vi.waitFor(() => expect(messages).toHaveLength(4));
+
+    expect(messages[3].active).toEqual([
+      { kind: "voice_studio_down", count: 1, model: "irodori_vd", status: null },
+      { kind: "voice_sender_down", count: 2, model: "voicevox", status: 500 },
+      { kind: "voice_studio_missed", count: 1, model: "chisame", status: null },
+    ]);
+  });
+
   it("1 回の読み取りに複数の kind があれば、順に反映する", async () => {
     const { messages } = await startHud();
 

@@ -162,6 +162,24 @@ describe("bubble.html (Phase 0.5-H)", () => {
     expect(BUBBLE_HTML).toMatch(/mode === "content"[\s\S]*?speech_status[\s\S]*?"done"[\s\S]*?hideBubble\(\)/);
   });
 
+  // 声の不調は status の吹き出しにも出す。キャラと道の対応は L2 の声の作り方 (characters.py) に合わせる。
+  // アルカは吹き出しがないので、表に載らない。
+  it("声の不調の表は、オクタメイドが sender、3 人が studio", () => {
+    const body = /const VOICE_PATHS = \{([\s\S]*?)\};/.exec(BUBBLE_HTML)?.[1] ?? "";
+    expect(Object.fromEntries([...body.matchAll(/^\s*([a-z]+):\s*"([a-z]+)"/gm)].map((m) => [m[1], m[2]]))).toEqual({
+      mimi: "studio",
+      chisame: "studio",
+      sakura: "studio",
+      octamaid: "sender",
+    });
+  });
+
+  // 赤の指定がキャラ別のアクセントカラーに負けると、赤くならない。
+  it("声の不調の赤い表示は、status mode に限った指定を持つ", () => {
+    expect(BUBBLE_HTML).toMatch(/body\.mode-status \.bubble-area\.voice-trouble\s*\{[^}]*border-left-color:\s*#e44/);
+    expect(BUBBLE_HTML).toContain("hud.degraded");
+  });
+
   // アルカは表示名の table と 2 種類のアクセントカラーに加え、content mode が動的に切り替える
   // CHAR_CLASSES にも載っていないと、前のキャラの色が残る。
   // "ruka:" の部分一致は aruka でも通ってしまうので、値まで含めて確認する。

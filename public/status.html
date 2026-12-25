@@ -46,7 +46,8 @@
     /* ── 劣化の帯 (ページ最上部の赤い帯) ─────────────
        L2 が LLM / TTS / OBS の失敗を数えて送る system.degraded を、V2 が hud.degraded にまとめて配る。
        WHY: 配信中に「何が、何回続いているか」を開発者が一目で見るための帯。失敗がなければ隠す。
-            このページ (/status) にだけ置く。OBS に映る /bubble/* と / には出さない。 */
+            帯はこのページ (/status) にだけ置く。OBS に映る側では、声の不調 (voice_*) だけを
+            bubble.html の status の吹き出しが出す。 */
     #degraded-band {
       display: flex;
       flex-wrap: wrap;
@@ -215,6 +216,7 @@
       { slug: "chisame",  label: "ちさめ" },
       { slug: "sakura",   label: "さくら" },
       { slug: "octamaid", label: "オクタメイド" },
+      { slug: "aruka",    label: "アルカ" },
     ];
 
     // 各キャラの最新 status を保持 (= 同 status だと SSE が来ない時の整合性維持)
@@ -311,8 +313,9 @@
     }
 
     // ── 劣化の帯 (= V2 が system.degraded をまとめて配る hud.degraded を描く) ─────
-    // kind ごとの短い名前。L2 の劣化の種類と V2 の events.ts (DEGRADED_KINDS) と同じ 10 種で、
+    // kind ごとの短い名前。L2 の劣化の種類と V2 の events.ts (DEGRADED_KINDS) と同じ 13 種で、
     // 食い違うと status.test.ts が赤くなる。知らない kind は、名前の代わりに kind をそのまま出す。
+    // voice_studio_missed のここの名前は、誰の声か分からないときのもの (分かるときは degradedLabel が名前を入れる)。
     const DEGRADED_LABELS = {
       router_none:      "ルーターの判定失敗",
       filler_none:      "つなぎ台詞の生成失敗",
@@ -324,7 +327,34 @@
       pipeline_error:   "Pipeline 失敗",
       publish_fail:     "イベント送信の失敗",
       obs_disconnected: "OBS 未接続",
+      voice_studio_down:   "スタジオのマイク：不調",
+      voice_sender_down:   "オクタメイド 送り出し：不調",
+      voice_studio_missed: "スタジオのマイク：声を拾えず",
     };
+
+    // 声の道の不調の kind。model には、モデル ID ではなく道や声のキーが入るので、帯にそのまま出さない。
+    const VOICE_KINDS = new Set(["voice_studio_down", "voice_sender_down", "voice_studio_missed"]);
+
+    // スタジオのマイクで作る声のキー → オクタメイドからの呼び方 (L2 の characters.py に合わせる)。
+    const VOICE_CALL_NAMES = {
+      mimi:    "ミミ様",
+      chisame: "ちさめさん",
+      sakura:  "さくらさん",
+      aruka:   "アルカ",
+    };
+
+    /**
+     * 帯の 1 項目の名前を決める。知らない kind は kind をそのまま返す。
+     *
+     * voice_studio_missed は、model の声のキーが表にあれば、誰の声を拾えなかったかを名前で出す。
+     */
+    function degradedLabel(item) {
+      if (item.kind === "voice_studio_missed" && Object.hasOwn(VOICE_CALL_NAMES, item.model)) {
+        return `スタジオのマイク：${VOICE_CALL_NAMES[item.model]}の声を拾えず`;
+      }
+      // Object.hasOwn: "constructor" などの名前が、プロトタイプの値を拾わないように
+      return Object.hasOwn(DEGRADED_LABELS, item.kind) ? DEGRADED_LABELS[item.kind] : item.kind;
+    }
 
     /** 帯の 1 項目の中の 1 つの部品 (kind / 回数 / モデル / status)。値は textContent で入れる。 */
     function degradedPart(className, text) {
@@ -348,13 +378,11 @@
         if (!item || typeof item.kind !== "string") continue;
         const li = document.createElement("li");
         li.className = "degraded-item";
-        // Object.hasOwn: "constructor" などの名前が、プロトタイプの値を拾わないように
-        const label = Object.hasOwn(DEGRADED_LABELS, item.kind) ? DEGRADED_LABELS[item.kind] : item.kind;
-        li.append(degradedPart("degraded-kind", label));
+        li.append(degradedPart("degraded-kind", degradedLabel(item)));
         if (Number.isInteger(item.count)) {
           li.append(degradedPart("degraded-count", `${item.count} 回連続`));
         }
-        if (typeof item.model === "string" && item.model) {
+        if (typeof item.model === "string" && item.model && !VOICE_KINDS.has(item.kind)) {
           li.append(degradedPart("degraded-model", item.model));
         }
         if (Number.isInteger(item.status)) {

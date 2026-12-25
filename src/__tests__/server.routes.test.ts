@@ -740,6 +740,8 @@ class FakePageElement {
   set textContent(value: string) {
     this.children.length = 0;
     this.ownText = String(value);
+    // 本物と同じく、textContent で入れた文字列は innerHTML からはエスケープされて読める (status.html の escapeHtml が使う)。
+    this.ownHtml = this.ownText.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   }
 
   get innerHTML(): string {
@@ -800,7 +802,10 @@ function runPageScript(html: string, extraGlobals: Record<string, unknown> = {})
     },
     location: { protocol: "http:", host: "192.0.2.10:3200" },
     setTimeout: (fn: () => void) => timers.push(fn),
-    clearTimeout: () => {},
+    // 取り消されたタイマーは、テストが後から呼んでも何もしないようにする (ID は timers の位置 + 1)。
+    clearTimeout: (id: number) => {
+      if (id > 0) timers[id - 1] = () => {};
+    },
     console,
     ...extraGlobals,
   });
@@ -856,7 +861,7 @@ describe("GET /status (劣化の帯)", () => {
     ]);
   });
 
-  it("10 種の kind のどれにも、日本語の名前が付く (kind の文字列をそのまま出さない)", async () => {
+  it("13 種の kind のどれにも、日本語の名前が付く (kind の文字列をそのまま出さない)", async () => {
     const page = runStatusScript(await fetchStatusHtml());
     const kinds = [
       "router_none",
@@ -869,6 +874,9 @@ describe("GET /status (劣化の帯)", () => {
       "pipeline_error",
       "publish_fail",
       "obs_disconnected",
+      "voice_studio_down",
+      "voice_sender_down",
+      "voice_studio_missed",
     ];
 
     page.sockets[0].onmessage({
@@ -876,7 +884,7 @@ describe("GET /status (劣化の帯)", () => {
     });
 
     const names = bandItems(page).map((text) => text.replace(/1 回連続$/, ""));
-    expect(names).toHaveLength(10);
+    expect(names).toHaveLength(13);
     for (const [i, kind] of kinds.entries()) {
       expect(names[i]).not.toBe(kind);
       expect(names[i]).not.toContain("_");
@@ -968,6 +976,66 @@ describe("GET /status (劣化の帯)", () => {
     warn.mockRestore();
   });
 
+  /** 1 件だけの帯を描かせて、その項目の文字列を返す。 */
+  async function bandOf(item: object): Promise<string[]> {
+    const page = runStatusScript(await fetchStatusHtml());
+    page.sockets[0].onmessage({ data: JSON.stringify({ type: "hud.degraded", active: [item] }) });
+    return bandItems(page);
+  }
+
+  it.each([
+    ["voice_studio_down", "irodori_vd", "スタジオのマイク：不調"],
+    ["voice_sender_down", "voicevox", "オクタメイド 送り出し：不調"],
+    ["voice_studio_missed", "mimi", "スタジオのマイク：ミミ様の声を拾えず"],
+    ["voice_studio_missed", "chisame", "スタジオのマイク：ちさめさんの声を拾えず"],
+    ["voice_studio_missed", "sakura", "スタジオのマイク：さくらさんの声を拾えず"],
+    ["voice_studio_missed", "aruka", "スタジオのマイク：アルカの声を拾えず"],
+  ])("声の不調 %s (%s) は「%s」と出し、model は出さない", async (kind, model, label) => {
+    expect(await bandOf({ kind, count: 2, model, status: 503 })).toEqual([`${label}2 回連続HTTP 503`]);
+  });
+
+  it.each([
+    ["表にないキー", "octamaid"],
+    ["知らないキー", "zzz"],
+    ["プロトタイプの名前", "constructor"],
+    ["null", null],
+  ])("voice_studio_missed の model が%sなら、名前を出さない", async (_label, model) => {
+    expect(await bandOf({ kind: "voice_studio_missed", count: 1, model, status: null })).toEqual([
+      "スタジオのマイク：声を拾えず1 回連続",
+    ]);
+  });
+
+  it("アルカのカードを、最初から並べる", async () => {
+    const page = runStatusScript(await fetchStatusHtml());
+    const cards = page.element("cards").children as FakePageElement[];
+    const aruka = cards.find((card) => card.id === "card-aruka");
+    expect(aruka?.innerHTML).toContain("アルカ");
+  });
+
+  // L2 は届かなかった文を、READY のカードの metadata (text と voice) に入れる。今のカードがそのまま描く。
+  it("READY のカードに、届かなかった文と「届いていません」を描く", async () => {
+    const page = runStatusScript(await fetchStatusHtml());
+
+    page.sockets[0].onmessage({
+      data: JSON.stringify({
+        type: "character.status.update",
+        payload: {
+          character: "chisame",
+          status: "ready",
+          metadata: { text: "<b>届かなかった台詞</b>", voice: "届いていません" },
+        },
+      }),
+    });
+
+    expect(page.element("card-chisame").className).toBe("card status-ready");
+    const rows = (page.element("meta-chisame").children as FakePageElement[]).map((row) => row.innerHTML);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toContain("text:");
+    expect(rows[0]).toContain("&lt;b&gt;届かなかった台詞&lt;/b&gt;");
+    expect(rows[1]).toContain("voice:");
+    expect(rows[1]).toContain("届いていません");
+  });
+
   // 帯を足しても、今までのキャラの状態カードの更新は変わらない。
   it("character.status.update のカード更新は、帯の追加のあとも動き、hud.degraded はカードを変えない", async () => {
     const page = runStatusScript(await fetchStatusHtml());
@@ -1003,63 +1071,229 @@ describe("GET /status (劣化の帯)", () => {
   });
 });
 
-// 配信の画面に映るページ。劣化は開発者だけが /status で見るもので、ここへは何も出さない。
-describe("GET /bubble/* (劣化を描かない)", () => {
-  const BUBBLE_PATHS = ["/bubble/status/mimi", "/bubble/raisehand/chisame", "/bubble/content"];
+// 配信の画面に映るページ。ここへ出すのは声の不調だけで、当たるキャラの status の吹き出しに限る。
+// ほかの劣化は、開発者が /status の帯で見る。
+describe("GET /bubble/* (声の不調だけを、当たるキャラの status の吹き出しに出す)", () => {
+  const STATUS_PATHS = [
+    "/bubble/status/mimi",
+    "/bubble/status/chisame",
+    "/bubble/status/sakura",
+    "/bubble/status/octamaid",
+  ];
+  const ALL_PATHS = [
+    ...STATUS_PATHS,
+    "/bubble/raisehand/mimi",
+    "/bubble/raisehand/chisame",
+    "/bubble/raisehand/sakura",
+    "/bubble/content",
+  ];
 
-  // 各モードで、そのモードが描く bubble.update。hud.degraded が何も描かないことの対照として使う。
-  const CONTROL_UPDATES: Record<string, object> = {
-    "/bubble/status/mimi": {
-      type: "bubble.update",
-      trace_id: "t-1",
-      payload: { character: "mimi", category: "speech_status", step: "thinking", text: "考え中" },
-    },
-    "/bubble/raisehand/chisame": {
-      type: "bubble.update",
-      trace_id: "t-1",
-      payload: { character: "chisame", category: "raisehand", step: "handraise", text: "挙手" },
-    },
-    "/bubble/content": {
-      type: "bubble.update",
-      trace_id: "t-1",
-      payload: { character: "mimi", category: "speech_content", step: "speaking", text: "発話" },
-    },
-  };
+  const item = (kind: string, model: string | null = null) => ({ kind, count: 1, model, status: null });
+  const SENDER_DOWN = item("voice_sender_down", "voicevox");
+  const STUDIO_DOWN = item("voice_studio_down", "irodori_vd");
+  const missed = (character: string) => item("voice_studio_missed", character);
 
-  it.each(BUBBLE_PATHS)("%s は hud.degraded を受けても何も描かず、エラーも出さない", async (path) => {
+  // 声の道に関係ない 10 種。model が自分のキャラの slug でも、吹き出しには当たらない。
+  const OTHER_KINDS = [
+    "router_none",
+    "filler_none",
+    "agent_fallback",
+    "collab_error",
+    "empty_response",
+    "refusal",
+    "tts_error",
+    "pipeline_error",
+    "publish_fail",
+    "obs_disconnected",
+  ];
+
+  /** /bubble/* のページを開いて、帯と合図を送る操作と、見えている中身を返す。 */
+  async function openBubble(path: string) {
     const html = await (await fetch(`${baseUrl}${path}`)).text();
+    const page = runBubbleScript(html, path);
+    const root = page.dom.querySelector(".bubble-area");
+    const textOf = (selector: string): string => page.dom.querySelector(selector).textContent;
+    const receive = (socket: number, message: object): void =>
+      page.sockets[socket].onmessage({ data: JSON.stringify(message) });
+    return {
+      ...page,
+      root,
+      /** hud.degraded を受け取らせる。 */
+      degraded: (active: object[], socket = 0) => receive(socket, { type: "hud.degraded", active }),
+      /** bubble.update を受け取らせる。 */
+      update: (payload: object, traceId = "t-1") => receive(0, { type: "bubble.update", trace_id: traceId, payload }),
+      /** 予約されているタイマー (安全弁など) を、すべて発火させる。 */
+      runTimers: () => page.timers.slice().forEach((fire) => fire()),
+      isVisible: (): boolean => root.classes.has("visible"),
+      isRed: (): boolean => root.classes.has("visible") && root.classes.has("voice-trouble"),
+      shown: () => ({
+        character: textOf(".bubble-character"),
+        text: textOf(".bubble-text"),
+        step: textOf(".bubble-step"),
+      }),
+    };
+  }
+
+  /** そのキャラの status の吹き出しに出る「思考中」の合図。 */
+  const thinking = (character: string) => ({ character, category: "speech_status", step: "thinking", text: "考え中" });
+
+  /** 帯を 1 通だけ送って、赤くなった status の吹き出しのキャラを返す。 */
+  async function redCharacters(active: object[]): Promise<string[]> {
+    const red: string[] = [];
+    for (const path of STATUS_PATHS) {
+      const bubble = await openBubble(path);
+      bubble.degraded(active);
+      if (bubble.isRed()) red.push(path.split("/").pop()!);
+    }
+    return red;
+  }
+
+  it.each(ALL_PATHS)("%s は、声に関係ない 10 種の帯では何も描かず、エラーも出さない", async (path) => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const { dom, sockets, timers } = runBubbleScript(html, path);
-    const area = dom.querySelector(".bubble-area");
+    const bubble = await openBubble(path);
+    const character = path.split("/").pop()!;
 
-    sockets[0].onmessage({ data: JSON.stringify(HUD_DEGRADED) });
+    bubble.degraded(OTHER_KINDS.map((kind) => item(kind, character)));
 
-    expect(area.classes.size).toBe(0);
-    expect(dom.querySelector(".bubble-character").textContent).toBe("");
-    expect(dom.querySelector(".bubble-text").textContent).toBe("");
-    expect(dom.querySelector(".bubble-step").textContent).toBe("");
-    expect(timers).toEqual([]);
+    expect(bubble.root.classes.size).toBe(0);
+    expect(bubble.shown()).toEqual({ character: "", text: "", step: "" });
+    expect(bubble.timers).toEqual([]);
     expect(error).not.toHaveBeenCalled();
     // 「知らない mode」の警告は出ない (出るなら、hud.degraded を bubble として扱い始めている)
     expect(warn).not.toHaveBeenCalled();
 
-    // 対照: このモードが描く bubble.update なら、同じ経路で描かれる (= 上の無表示は、受信が死んでいたからではない)
-    sockets[0].onmessage({ data: JSON.stringify(CONTROL_UPDATES[path]) });
-    expect(area.classes.has("visible")).toBe(true);
-
+    // 対照: このページが描く bubble.update なら、同じ経路で描かれる (= 上の無表示は、受信が死んでいたからではない)
+    const [, , mode] = path.split("/");
+    bubble.update(
+      mode === "raisehand"
+        ? { character, category: "raisehand", step: "handraise", text: "挙手" }
+        : mode === "status"
+          ? thinking(character)
+          : { character: "mimi", category: "speech_content", step: "speaking", text: "発話" },
+    );
+    expect(bubble.isVisible()).toBe(true);
     error.mockRestore();
     warn.mockRestore();
   });
 
-  it("hud.degraded を、payload がなくても落とさない (Event Envelope ではないため payload を持たない)", async () => {
-    const html = await (await fetch(`${baseUrl}/bubble/status/mimi`)).text();
+  it("声に関係ない帯と空の帯は、出ている「思考中」を変えない", async () => {
+    const bubble = await openBubble("/bubble/status/mimi");
+    bubble.update(thinking("mimi"));
+    const before = bubble.shown();
+
+    bubble.degraded(OTHER_KINDS.map((kind) => item(kind, "mimi")));
+    bubble.degraded([]);
+
+    expect(bubble.isVisible()).toBe(true);
+    expect(bubble.isRed()).toBe(false);
+    expect(bubble.shown()).toEqual(before);
+  });
+
+  it.each(ALL_PATHS.filter((path) => !STATUS_PATHS.includes(path)))("%s は声の不調の帯でも何も描かない", async (path) => {
+    const bubble = await openBubble(path);
+
+    bubble.degraded([SENDER_DOWN, STUDIO_DOWN, missed("mimi"), missed("chisame")]);
+
+    expect(bubble.root.classes.size).toBe(0);
+    expect(bubble.shown()).toEqual({ character: "", text: "", step: "" });
+  });
+
+  it.each([
+    ["送り出しの不調はオクタメイドだけ", [SENDER_DOWN], ["octamaid"]],
+    ["スタジオの不調は 3 人だけ", [STUDIO_DOWN], ["mimi", "chisame", "sakura"]],
+    ["一人だけの不調はその人だけ", [missed("chisame")], ["chisame"]],
+    ["吹き出しのないアルカの不調は、どこにも出ない", [missed("aruka")], []],
+    ["2 つの帯が同時なら、それぞれ当たるキャラ", [SENDER_DOWN, missed("sakura")], ["sakura", "octamaid"]],
+    ["両方の道が不調なら 4 人とも", [STUDIO_DOWN, SENDER_DOWN], ["mimi", "chisame", "sakura", "octamaid"]],
+  ])("%s が赤くなる", async (_label, active, expected) => {
+    expect(await redCharacters(active)).toEqual(expected);
+  });
+
+  it.each([
+    ["/bubble/status/octamaid", [SENDER_DOWN], "オクタメイド", "送り出し：不調"],
+    ["/bubble/status/mimi", [STUDIO_DOWN], "ミミ・オクタヴィア", "スタジオのマイク：不調"],
+    ["/bubble/status/chisame", [missed("chisame")], "波心ちさめ", "スタジオのマイク：声を拾えず"],
+    // L2 が missed を消す前に道の不調が出る瞬間は、道の不調を出す。
+    ["/bubble/status/sakura", [missed("sakura"), STUDIO_DOWN], "八重笠さくら", "スタジオのマイク：不調"],
+  ])("%s は名前と文言を出す", async (path, active, character, text) => {
+    const bubble = await openBubble(path);
+
+    bubble.degraded(active);
+
+    expect(bubble.shown()).toEqual({ character, text, step: "" });
+  });
+
+  it("「思考中」は、帯が出た時点で不調の表示に替わり、前の安全弁でも消えない", async () => {
+    const bubble = await openBubble("/bubble/status/octamaid");
+    bubble.update(thinking("octamaid"));
+    expect(bubble.shown().step).toBe("思考中");
+
+    bubble.degraded([SENDER_DOWN]);
+    bubble.runTimers();
+
+    expect(bubble.isRed()).toBe(true);
+    expect(bubble.shown().text).toBe("送り出し：不調");
+  });
+
+  it("帯がある間は、30 秒の安全弁、done、発話開始の合図、ほかの step でも消さず、書き換えない", async () => {
+    const bubble = await openBubble("/bubble/status/mimi");
+    bubble.degraded([STUDIO_DOWN]);
+    const red = bubble.shown();
+
+    bubble.update(thinking("mimi"), "t-2");
+    bubble.update({ character: "mimi", category: "speech_status", step: "answering", text: "応答準備" }, "t-2");
+    bubble.update({ character: "mimi", category: "speech_content", step: "speaking", text: "発話" }, "t-2");
+    bubble.update({ character: "mimi", category: "speech_status", step: "done", text: "" }, "t-2");
+    bubble.runTimers();
+
+    expect(bubble.isRed()).toBe(true);
+    expect(bubble.shown()).toEqual(red);
+  });
+
+  it("帯から外れたら消し、次の合図は赤ではない通常の表示になる", async () => {
+    const bubble = await openBubble("/bubble/status/chisame");
+    bubble.degraded([missed("chisame")]);
+
+    // 一人の不調が別の人へ移っても、自分は外れる。
+    bubble.degraded([missed("mimi")]);
+    expect(bubble.isVisible()).toBe(false);
+
+    bubble.update(thinking("chisame"), "t-2");
+    expect(bubble.isVisible()).toBe(true);
+    expect(bubble.isRed()).toBe(false);
+    expect(bubble.shown().step).toBe("思考中");
+  });
+
+  it("つなぎ直した直後の一覧で、赤い表示が戻る", async () => {
+    const bubble = await openBubble("/bubble/status/octamaid");
+    bubble.degraded([SENDER_DOWN]);
+
+    // V2 の再起動: 切断の間は出したままにし、つなぎ直した直後の 1 通 (空) で消える。
+    bubble.sockets[0].onclose();
+    expect(bubble.isRed()).toBe(true);
+    bubble.timers.at(-1)!();  // 最後に予約されたのが、つなぎ直し
+    expect(bubble.sockets).toHaveLength(2);
+    bubble.degraded([], 1);
+    expect(bubble.isVisible()).toBe(false);
+
+    // 次のつなぎ直しで、不調が続いている一覧が届けば、また赤くなる。
+    bubble.sockets[1].onclose();
+    bubble.timers.at(-1)!();
+    expect(bubble.sockets).toHaveLength(3);
+    bubble.degraded([SENDER_DOWN], 2);
+    expect(bubble.isRed()).toBe(true);
+    expect(bubble.shown().text).toBe("送り出し：不調");
+  });
+
+  it("active がない hud.degraded でも落とさない", async () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
-    const { sockets } = runBubbleScript(html, "/bubble/status/mimi");
+    const bubble = await openBubble("/bubble/status/mimi");
 
-    sockets[0].onmessage({ data: JSON.stringify({ type: "hud.degraded", active: [] }) });
-    sockets[0].onmessage({ data: JSON.stringify({ type: "hud.degraded" }) });
+    bubble.sockets[0].onmessage({ data: JSON.stringify({ type: "hud.degraded" }) });
+    bubble.degraded([null as unknown as object]);
 
+    expect(bubble.root.classes.size).toBe(0);
     expect(error).not.toHaveBeenCalled();
     error.mockRestore();
   });
