@@ -8,7 +8,8 @@
  *                  WebSocket の接続数 (起動の点検が読む)
  * - Redis Streams Consumer: tts.done を購読 → hud.caption を生成・publish
  * - system.degraded (L2 の失敗の知らせ) を種類ごとの状態にまとめ、hud.degraded として /ws の全員へ配る
- *   (描くのは /status の赤い帯だけ。OBS に映る /bubble/* と / は無視する)
+ *   (/status は全種類を赤い帯に描く。OBS に映る側は、声の不調の 3 種だけを当たるキャラの
+ *   /bubble/status/* の吹き出しに出し、ほかの種類は出さない。/ はどの種類も描かない)
  */
 
 import "dotenv/config";

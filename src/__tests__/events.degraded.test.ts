@@ -5,7 +5,7 @@
  *
  * L2 との契約 (aibyss-workspace の specs/examples/system.degraded.json が例):
  * - payload は kind / count / model / status の 4 項目だけ
- * - kind は 10 種の許可リスト。知らない kind は捨てる
+ * - kind は 13 種の許可リスト。知らない kind は捨てる
  * - count は 0 以上の整数 (連続の回数。0 は回復)
  * - model は英数字と . - _ : / だけの 64 字まで、または null
  * - status は HTTP status の整数、または null
@@ -24,7 +24,7 @@ vi.mock("../schema.js", () => ({
   validateEvent: vi.fn(),
 }));
 
-/** 契約の 10 種。DEGRADED_KINDS をそのまま写さず、ここで別に書いて突き合わせる。 */
+/** 契約の 13 種。DEGRADED_KINDS をそのまま写さず、ここで別に書いて突き合わせる。 */
 const CONTRACT_KINDS = [
   "router_none",
   "filler_none",
@@ -36,13 +36,16 @@ const CONTRACT_KINDS = [
   "pipeline_error",
   "publish_fail",
   "obs_disconnected",
+  "voice_studio_down",
+  "voice_sender_down",
+  "voice_studio_missed",
 ];
 
 const VALID = { kind: "router_none", count: 2, model: "claude-haiku-4-5", status: 429 };
 
 describe("DEGRADED_KINDS", () => {
   // 帯に出す kind の許可リスト。増減は L2 との契約の変更なので、気づかず変わらないよう固定する。
-  it("契約の 10 種だけを、この順で持つ", () => {
+  it("契約の 13 種だけを、この順で持つ", () => {
     expect([...DEGRADED_KINDS]).toEqual(CONTRACT_KINDS);
   });
 });
@@ -80,6 +83,20 @@ describe("parseDegradedPayload", () => {
 
   it("count 0 (回復) も読む。帯から外すかどうかは、受け取った側が決める", () => {
     expect(parseDegradedPayload({ ...VALID, count: 0 })).toEqual({ ...VALID, count: 0 });
+  });
+
+  // 声の不調の model は、モデル ID ではなく道や声のキー。model の規則に合うので、そのまま読める。
+  it.each([
+    ["voice_studio_down", "irodori_vd"],
+    ["voice_sender_down", "voicevox"],
+    ["voice_studio_missed", "chisame"],
+  ])("%s の model %s を読む", (kind, model) => {
+    expect(parseDegradedPayload({ kind, count: 1, model, status: null })).toEqual({
+      kind,
+      count: 1,
+      model,
+      status: null,
+    });
   });
 
   it("model と status が null でも読む", () => {

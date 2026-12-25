@@ -154,9 +154,13 @@ export function buildHudCaptionFromBubble(bubble: EventEnvelope): EventEnvelope 
 /**
  * system.degraded の kind の許可リスト。
  *
- * WHY: L2 (degradation.py) が数える失敗の種類と同じ 10 種。V2 はここにない kind を捨てる。
+ * WHY: L2 (degradation.py) が数える失敗の種類と同じ 13 種。V2 はここにない kind を捨てる。
  *      /status の帯へ出すのは許可リストを通った値だけにして、L2 が想定外の文字列を送っても
  *      そのまま画面へ出さない。status.html の日本語の名前の一覧とは、status.test.ts が本数を突き合わせる。
+ *
+ * 末尾の 3 種 (voice_*) は、声の道の不調。これだけは /status の帯に加えて、bubble.html が
+ * 当たるキャラの status の吹き出しにも出す。voice_studio_missed の model は、拾えなかった声の
+ * キー (キャラの slug) が入る。
  */
 export const DEGRADED_KINDS = [
   "router_none",
@@ -169,6 +173,9 @@ export const DEGRADED_KINDS = [
   "pipeline_error",
   "publish_fail",
   "obs_disconnected",
+  "voice_studio_down",
+  "voice_sender_down",
+  "voice_studio_missed",
 ] as const;
 
 export type DegradedKind = (typeof DEGRADED_KINDS)[number];

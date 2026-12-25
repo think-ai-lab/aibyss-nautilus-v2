@@ -2,6 +2,8 @@
 node_modules/
 dist/
 .env
+# vitest 5 が結果や添付を書き出すことがある場所
+.vitest/
 
 # ── Byte-compiled / optimized / DLL files ────────────────────────
 __pycache__/

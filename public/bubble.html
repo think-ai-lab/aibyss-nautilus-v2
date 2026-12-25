@@ -136,6 +136,16 @@
     body.char-octamaid .bubble-character, .bubble-area.char-octamaid .bubble-character { color: #6ee8de; }
     body.char-ruka     .bubble-character, .bubble-area.char-ruka     .bubble-character { color: #f0c06e; }
     body.char-aruka    .bubble-character, .bubble-area.char-aruka    .bubble-character { color: #9fb0d0; }
+
+    /*
+     * 声の不調 (status mode だけ)。上のキャラ別アクセントカラーより強い指定にして、赤で上書きする。
+     * 色は /status の劣化の帯に合わせる。
+     */
+    body.mode-status .bubble-area.voice-trouble {
+      background: rgba(139, 26, 26, 0.9);
+      border-left-color: #e44;
+    }
+    body.mode-status .bubble-area.voice-trouble .bubble-character { color: #fff; }
   </style>
 </head>
 <body>
@@ -273,10 +283,70 @@
       area.text.textContent = text || "";
       area.step.textContent = STEP_LABELS[step] ?? step;
 
+      area.root.classList.remove("voice-trouble");
       area.root.classList.add("visible");
 
       if (statusSafetyTimer) clearTimeout(statusSafetyTimer);
       statusSafetyTimer = setTimeout(() => hideBubble(), 30000);
+    }
+
+    // ─── 声の不調の表示 (= status mode のみ、hud.degraded で出し入れ) ───
+    // 自分の声が通る道。オクタメイドは送り出し (sender)、3 人はスタジオのマイク (studio)。
+    // ここにないキャラは、どの帯にも当たらない。
+    const VOICE_PATHS = {
+      mimi:     "studio",
+      chisame:  "studio",
+      sakura:   "studio",
+      octamaid: "sender",
+    };
+
+    // 今、声の不調を出しているか。出している間は、bubble.update で書き換えも消しもしない。
+    let voiceTroubleShown = false;
+
+    /**
+     * 今続いている劣化の一覧から、自分の声の不調の文言を決める。当たる帯がなければ null。
+     *
+     * voice_studio_missed (一人の声だけ拾えない) は、model の声のキーが自分のときだけ当たる。
+     * 道の不調と一人の不調が両方ある瞬間は、道の不調を出す。
+     */
+    function voiceTroubleText(active) {
+      const path = VOICE_PATHS[myCharacter];
+      if (!path || !Array.isArray(active)) return null;
+      const has = (kind) => active.some((item) => item?.kind === kind);
+
+      if (path === "sender") return has("voice_sender_down") ? "送り出し：不調" : null;
+      if (has("voice_studio_down")) return "スタジオのマイク：不調";
+      const missed = active.some(
+        (item) => item?.kind === "voice_studio_missed" && item.model === myCharacter,
+      );
+      return missed ? "スタジオのマイク：声を拾えず" : null;
+    }
+
+    /**
+     * hud.degraded のたびに呼ぶ。当たる帯があれば赤い表示を出し、外れたら消す。
+     *
+     * WHY: 声の不調は、合図 1 回で終わる状態遷移と違い、直るまで続く。30 秒の安全弁や done で消すと、
+     *      声が出ないままなのに表示だけ消えるので、出し入れは帯の有無だけで決める。
+     *      声に関係ない帯だけのときは何もしない (= 出ている「思考中」などを消さない)。
+     */
+    function updateVoiceTrouble(active) {
+      const text = voiceTroubleText(active);
+      if (text === null) {
+        if (voiceTroubleShown) {
+          voiceTroubleShown = false;
+          hideBubble();  // 赤の class は残す (消える途中で色が戻らないように)。次の通常表示で外す
+        }
+        return;
+      }
+
+      voiceTroubleShown = true;
+      if (statusSafetyTimer) clearTimeout(statusSafetyTimer);
+      area.character.textContent = CHARACTER_NAMES[myCharacter];
+      area.text.textContent = text;
+      area.step.textContent = "";
+      area.root.classList.remove("hiding");
+      area.root.classList.add("voice-trouble");
+      area.root.classList.add("visible");
     }
 
     // ─── speech_content 表示 logic (= speaking 中の chunk text 更新) ───
@@ -369,6 +439,8 @@
       if (mode === "raisehand") {
         showRaisehand(payload);
       } else if (mode === "status") {
+        // 声の不調を出している間は、ほかの step でも発話開始の合図でも、書き換えず消さない。
+        if (voiceTroubleShown) return;
         // Phase 0.5-K-3: 自キャラの speech_content (= 発話物理開始) を受信したら
         // status bubble は引っ込む (= content bubble に主役を譲る、視聴者の認知を
         // 「ステータス」から「実際の発話内容」にフォーカス)。
@@ -411,6 +483,12 @@
         try {
           // WebSocket message は SSE と違い `data: ` framing なしの素 JSON 文字列
           const event = JSON.parse(e.data);
+          // hud.degraded: V2 が配る「今続いている劣化の全体」(接続の直後にも届く)。
+          // 吹き出しに出すのは声の不調だけで、status mode 以外は使わない。
+          if (event.type === "hud.degraded") {
+            if (mode === "status") updateVoiceTrouble(event.active);
+            return;
+          }
           if (!isForMe(event)) return;
           handleBubbleUpdate(event.payload, event.trace_id);
         } catch (err) {

@@ -44,6 +44,7 @@ describe("status.html (Phase 0.5-B-α)", () => {
     expect(STATUS_HTML).toContain('slug: "sakura"');
     expect(STATUS_HTML).toContain('slug: "octamaid"');
     expect(STATUS_HTML).toContain('slug: "ruka"');
+    expect(STATUS_HTML).toContain('slug: "aruka"');
   });
 
   it("7 status 値すべてに対する CSS スタイルを持つ", () => {
@@ -106,7 +107,7 @@ describe("status.html (劣化の帯)", () => {
     expect(STATUS_HTML).toMatch(/#degraded-band\[hidden\]\s*\{\s*display:\s*none;\s*\}/);
   });
 
-  it("kind ごとの日本語の名前が、許可リストの 10 種と過不足なく同じ", () => {
+  it("kind ごとの日本語の名前が、許可リストの 13 種と過不足なく同じ", () => {
     // V2 が通す kind (events.ts の DEGRADED_KINDS) と、ページの名前の一覧がずれると、
     // 通っているのに名前のない kind (または、来ない名前) ができる。
     expect(labelKeys().sort()).toEqual([...DEGRADED_KINDS].sort());
@@ -117,12 +118,30 @@ describe("status.html (劣化の帯)", () => {
     expect(STATUS_HTML).toContain("Object.hasOwn(DEGRADED_LABELS");
   });
 
-  // 帯は /status だけの機能。OBS に映る /bubble/* と / が同じ種類を描き始めないよう、ページ側に目印がないことを見る。
-  it("bubble.html と index.html には、帯の目印がない", () => {
+  // スタジオのマイクで作る声の呼び方。オクタメイドは送り出し、ルカは話さないので、載らない。
+  it("声の呼び方の表は、スタジオのマイクの 4 人を持つ", () => {
+    const body = /const VOICE_CALL_NAMES = \{([\s\S]*?)\};/.exec(STATUS_HTML)?.[1] ?? "";
+    expect([...body.matchAll(/^\s*([a-z]+):\s*"([^"]+)"/gm)].map((m) => [m[1], m[2]])).toEqual([
+      ["mimi", "ミミ様"],
+      ["chisame", "ちさめさん"],
+      ["sakura", "さくらさん"],
+      ["aruka", "アルカ"],
+    ]);
+  });
+
+  /** public/ のページを読む。 */
+  const readPage = (file: string): string =>
+    readFileSync(fileURLToPath(new URL(`../../public/${file}`, import.meta.url)), "utf-8");
+
+  // 帯は /status だけの機能。OBS に映るページが帯の部品を持ち始めないことを見る。
+  it("bubble.html と index.html には、帯の部品がない", () => {
     for (const file of ["bubble.html", "index.html"]) {
-      const html = readFileSync(fileURLToPath(new URL(`../../public/${file}`, import.meta.url)), "utf-8");
-      expect(html).not.toContain("hud.degraded");
-      expect(html).not.toContain("degraded-band");
+      expect(readPage(file)).not.toContain("degraded-band");
     }
+  });
+
+  // bubble.html は声の不調のためだけに hud.degraded を受ける。開発用の index.html は受けない。
+  it("index.html は hud.degraded を扱わない", () => {
+    expect(readPage("index.html")).not.toContain("hud.degraded");
   });
 });
