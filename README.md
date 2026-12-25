@@ -54,6 +54,8 @@ pnpm install
 cp .env.example .env
 ```
 
+**新しい版は 7 日待つ**: `pnpm-workspace.yaml` の `minimumReleaseAge` で、公開から 7 日たっていない版は入れない（乗っ取られた版は、多くが数日のうちに取り下げられるため）。急ぎで要るときは、同じファイルの `minimumReleaseAgeExclude` に `名前@版` を理由のコメントつきで足し、7 日たったら外す。
+
 ### 起動
 
 ```powershell
@@ -264,6 +266,8 @@ pnpm test
 Redis 接続不要。全テストはモックベース。手元の `.env` は開かない（`vitest.config.ts` で `envDir` と `DOTENV_CONFIG_PATH` を `.env` のない場所へ向けている）。
 
 `run-scripts.test.ts` だけは本物の PowerShell を使う。Windows で pwsh 7.5 以上があるときに流し、それ以外は skip する。スクリプトを一時ディレクトリへ写し、ダミーの `.env` と記録するだけの偽の `pnpm.cmd` を置いて流すので、手元の `.env` は読まず、サービスも起動しない。
+
+GitHub では、`main` と `ci/` で始まる枝への push、pull request、手動の実行で、`.github/workflows/ci.yml` が Windows で `pnpm typecheck` と `pnpm test` を流す（`aibyss-workspace` は既定の枝を隣に置く）。Redis の統合テスト（`bus.integration`）は GitHub では流れず skip になるので、手元の `check-all.ps1` で流す。
 
 ## アーキテクチャ
 
