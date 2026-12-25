@@ -1211,12 +1211,12 @@ describe("GET /bubble/* (声の不調だけを、当たるキャラの status �
   });
 
   it.each([
-    ["/bubble/status/octamaid", [SENDER_DOWN], "オクタメイド", "送り出し：不調"],
-    ["/bubble/status/mimi", [STUDIO_DOWN], "ミミ・オクタヴィア", "スタジオのマイク：不調"],
-    ["/bubble/status/chisame", [missed("chisame")], "波心ちさめ", "スタジオのマイク：声を拾えず"],
+    ["/bubble/status/octamaid", [SENDER_DOWN], "オクタメイド", "送り出し\n不調"],
+    ["/bubble/status/mimi", [STUDIO_DOWN], "ミミ・オクタヴィア", "スタジオのマイク\n不調"],
+    ["/bubble/status/chisame", [missed("chisame")], "波心ちさめ", "スタジオのマイク\n声を拾えず"],
     // L2 が missed を消す前に道の不調が出る瞬間は、道の不調を出す。
-    ["/bubble/status/sakura", [missed("sakura"), STUDIO_DOWN], "八重笠さくら", "スタジオのマイク：不調"],
-  ])("%s は名前と文言を出す", async (path, active, character, text) => {
+    ["/bubble/status/sakura", [missed("sakura"), STUDIO_DOWN], "八重笠さくら", "スタジオのマイク\n不調"],
+  ])("%s は名前と、「どこが」「どうなったか」の 2 行を出す", async (path, active, character, text) => {
     const bubble = await openBubble(path);
 
     bubble.degraded(active);
@@ -1233,7 +1233,7 @@ describe("GET /bubble/* (声の不調だけを、当たるキャラの status �
     bubble.runTimers();
 
     expect(bubble.isRed()).toBe(true);
-    expect(bubble.shown().text).toBe("送り出し：不調");
+    expect(bubble.shown().text).toBe("送り出し\n不調");
   });
 
   it("帯がある間は、30 秒の安全弁、done、発話開始の合図、ほかの step でも消さず、書き換えない", async () => {
@@ -1283,7 +1283,7 @@ describe("GET /bubble/* (声の不調だけを、当たるキャラの status �
     expect(bubble.sockets).toHaveLength(3);
     bubble.degraded([SENDER_DOWN], 2);
     expect(bubble.isRed()).toBe(true);
-    expect(bubble.shown().text).toBe("送り出し：不調");
+    expect(bubble.shown().text).toBe("送り出し\n不調");
   });
 
   it("active がない hud.degraded でも落とさない", async () => {

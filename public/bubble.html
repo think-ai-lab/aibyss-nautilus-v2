@@ -140,12 +140,31 @@
     /*
      * 声の不調 (status mode だけ)。上のキャラ別アクセントカラーより強い指定にして、赤で上書きする。
      * 色は /status の劣化の帯に合わせる。
+     *
+     * 文は「どこが」と「どうなったか」の 2 行 (voiceTroubleText が改行でつなぐ)。どうなったかを大きくする。
+     * WHY: 1 行の文のままだと、300x200 の source では「スタジオのマ / イク：不調」のように言葉の途中で折れて、
+     *      一目で読めなかった。余白を詰め、いちばん長い「スタジオのマイク」(8 字) と「声を拾えず」(5 字) が
+     *      それぞれ 1 行に収まる大きさにしてある。文を長くするときは、300x200 で収まるかを見る (折り返さない)。
      */
     body.mode-status .bubble-area.voice-trouble {
       background: rgba(139, 26, 26, 0.9);
       border-left-color: #e44;
+      padding: 12px 16px;
     }
-    body.mode-status .bubble-area.voice-trouble .bubble-character { color: #fff; }
+    body.mode-status .bubble-area.voice-trouble .bubble-character {
+      color: #fff;
+      font-size: 24px;
+    }
+    body.mode-status .bubble-area.voice-trouble .bubble-text {
+      font-size: 50px;
+      font-weight: 700;
+      line-height: 1.25;
+      white-space: pre;
+    }
+    body.mode-status .bubble-area.voice-trouble .bubble-text::first-line {
+      font-size: 30px;
+      font-weight: 400;
+    }
   </style>
 </head>
 <body>
@@ -305,6 +324,7 @@
 
     /**
      * 今続いている劣化の一覧から、自分の声の不調の文言を決める。当たる帯がなければ null。
+     * 文言は「どこが」と「どうなったか」を改行でつないだ 2 行 (見た目は .voice-trouble の CSS)。
      *
      * voice_studio_missed (一人の声だけ拾えない) は、model の声のキーが自分のときだけ当たる。
      * 道の不調と一人の不調が両方ある瞬間は、道の不調を出す。
@@ -314,12 +334,12 @@
       if (!path || !Array.isArray(active)) return null;
       const has = (kind) => active.some((item) => item?.kind === kind);
 
-      if (path === "sender") return has("voice_sender_down") ? "送り出し：不調" : null;
-      if (has("voice_studio_down")) return "スタジオのマイク：不調";
+      if (path === "sender") return has("voice_sender_down") ? "送り出し\n不調" : null;
+      if (has("voice_studio_down")) return "スタジオのマイク\n不調";
       const missed = active.some(
         (item) => item?.kind === "voice_studio_missed" && item.model === myCharacter,
       );
-      return missed ? "スタジオのマイク：声を拾えず" : null;
+      return missed ? "スタジオのマイク\n声を拾えず" : null;
     }
 
     /**
