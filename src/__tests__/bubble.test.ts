@@ -180,6 +180,25 @@ describe("bubble.html (Phase 0.5-H)", () => {
     expect(BUBBLE_HTML).toContain("hud.degraded");
   });
 
+  // 1 行の文のままだと「スタジオのマ / イク：不調」のように言葉の途中で折れて、一目で読めなかった。
+  // 折り返さない指定なので、字を大きくしたり文を長くしたりすると、今度は右へはみ出す。
+  it("声の不調の 2 行は、300x200 の source で折れず、はみ出さない", () => {
+    const red = String.raw`body\.mode-status \.bubble-area\.voice-trouble`;
+    const px = (selector: string, property: string): number =>
+      Number(new RegExp(`${red}${selector}\\s*\\{[^}]*${property}:[^;]*?(\\d+)px;`).exec(BUBBLE_HTML)?.[1]);
+    const body = /function voiceTroubleText\([\s\S]*?\n    \}/.exec(BUBBLE_HTML)?.[0] ?? "";
+    const texts = [...body.matchAll(/"([^"]*\\n[^"]*)"/g)].map((m) => m[1].split("\\n"));
+    const room = 300 - 10 - 2 * px("", "padding"); // 左の線 (10px) と左右の余白を引いた幅
+
+    expect(texts).toHaveLength(3);
+    expect(BUBBLE_HTML).toMatch(new RegExp(`${red} \\.bubble-text\\s*\\{[^}]*white-space:\\s*pre;`));
+    for (const [where, what] of texts) {
+      // 全角 1 字の幅は、字の大きさと同じ
+      expect(where.length * px(" \\.bubble-text::first-line", "font-size")).toBeLessThanOrEqual(room);
+      expect(what.length * px(" \\.bubble-text", "font-size")).toBeLessThanOrEqual(room);
+    }
+  });
+
   // アルカは表示名の table と 2 種類のアクセントカラーに加え、content mode が動的に切り替える
   // CHAR_CLASSES にも載っていないと、前のキャラの色が残る。
   // "ruka:" の部分一致は aruka でも通ってしまうので、値まで含めて確認する。

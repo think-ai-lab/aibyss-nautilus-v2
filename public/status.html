@@ -47,7 +47,8 @@
        L2 が LLM / TTS / OBS の失敗を数えて送る system.degraded を、V2 が hud.degraded にまとめて配る。
        WHY: 配信中に「何が、何回続いているか」を開発者が一目で見るための帯。失敗がなければ隠す。
             帯はこのページ (/status) にだけ置く。OBS に映る側では、声の不調 (voice_*) だけを
-            bubble.html の status の吹き出しが出す。 */
+            bubble.html の status の吹き出しが出す。
+            失敗の名前は、横の画面に置いても一目で読めるように、カードのキャラ名より大きくする。 */
     #degraded-band {
       display: flex;
       flex-wrap: wrap;
@@ -62,7 +63,7 @@
     }
     /* WHY: display: flex が hidden 属性の display: none に勝つので、隠すときは明示する */
     #degraded-band[hidden] { display: none; }
-    .degraded-title { font-size: 16px; letter-spacing: 0.05em; }
+    .degraded-title { font-size: 26px; letter-spacing: 0.05em; }
     #degraded-list {
       display: flex;
       flex-wrap: wrap;
@@ -72,13 +73,13 @@
     .degraded-item {
       display: inline-flex;
       align-items: baseline;
-      gap: 8px;
-      padding: 2px 12px;
+      gap: 10px;
+      padding: 4px 16px;
       border-radius: 12px;
       background: rgba(0, 0, 0, 0.3);
-      font-size: 14px;
+      font-size: 16px;
     }
-    .degraded-kind  { font-weight: bold; }
+    .degraded-kind  { font-size: 26px; font-weight: bold; }
     .degraded-count { color: #fcc; }
     .degraded-model,
     .degraded-status {
