@@ -19,7 +19,7 @@
 #     入れると環境変数ごと消える)。5.1 ではこのファイルが読めず文字化けした構文エラーになるので、先頭の #Requires で
 #     原因を伝えて止める
 #   - Redis が起動中 (docker compose up -d redis)
-#   - .env.dev が存在する (cp .env.example .env.dev して REDIS_STREAM_KEY を変更)
+#   - .env.dev が存在する (cp .env.dev.example .env.dev)
 #
 # 使い方: PowerShell から実行
 #   .\scripts\run_dev.ps1
@@ -86,7 +86,7 @@ Set-Location -LiteralPath $RepoRoot
 
 $DevEnvFile = Join-Path $RepoRoot ".env.dev"
 if (-not (Test-Path -LiteralPath $DevEnvFile)) {
-    Write-Error ".env.dev が見つかりません。先に 'cp .env.example .env.dev' を実行して REDIS_STREAM_KEY を変更してください。"
+    Write-Error ".env.dev が見つかりません。先に 'cp .env.dev.example .env.dev' を実行してください。"
     exit 1
 }
 
