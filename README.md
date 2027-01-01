@@ -10,16 +10,13 @@ L2 が LLM・TTS・OBS などの失敗を数えて送る `system.degraded` は�
 
 関連リポジトリ: [L2 = aibyss-lab-lounge](https://github.com/think-ai-lab/aibyss-lab-lounge)（会話ランタイム / 発行元）・[C2 = aibyss-coral-chronicle](https://github.com/think-ai-lab/aibyss-coral-chronicle)（歴史書 / RAG）・[aibyss-workspace](https://github.com/think-ai-lab/aibyss-workspace)（港 / 共通スキーマ）。
 
-> **テスト**: 433 件 (= bus + events + events.bubble + events.degraded + status + bubble + server.routes + server.ws + server.wiring + run-scripts + bus.integration)。bus.integration の 8 件は、テスト専用の Redis（aibyss-workspace の compose の `redis-test`、127.0.0.1:16379）を使い、`REDIS_TEST_URL` がないと skip する（aibyss-workspace の `scripts/check-all.ps1` が起動から片付けまでを行う）
-> **実装状況** (2026-05-25):
-> - Phase 0.5-B-α — `/status` キャラクター状態 dashboard (= mimi/chisame/sakura/octamaid/ruka の READY/THINKING/TOOL_CALLING/RAISEHAND/TALKING を card 表示)
-> - Phase 0.5-E — bubble 3 系統分離 (raisehand / speech_status / speech_content category)
-> - Phase 0.5-H — bubble をキャラ × 用途で 8 OBS sources に分割 (= 立ち絵隣に独立配置可能)
-> - Phase 0.5-H-5/H-7 — `Cache-Control: no-store` + V2 起動時刻注入 (= OBS CEF cache 問題対策)
-> - Phase 0.5-K — approval / status hide / pose neutral / done event の 5 段階 UX 改善
-> - Phase 0.5-L — SSE → WebSocket 移行 (= Chromium per-origin 接続上限 6 突破、WS 上限 255)
-> - 劣化の赤い帯 — L2 の `system.degraded` を種類ごとにまとめ、`/status` の赤い帯に出す (= [確かめ方](#劣化の赤い帯を確かめるstatus))
-> - 声の不調の吹き出し — 声の 3 種は、当たるキャラの status の吹き出しにも出す (= [声の不調の吹き出し](#声の不調の吹き出しbubblestatus))
+> **テスト**: 435 件 (= bus + events + events.bubble + events.degraded + status + bubble + server.routes + server.ws + server.wiring + run-scripts + bus.integration)。bus.integration の 8 件は、テスト専用の Redis（aibyss-workspace の compose の `redis-test`、127.0.0.1:16379）を使い、`REDIS_TEST_URL` がないと skip する（aibyss-workspace の `scripts/check-all.ps1` が起動から片付けまでを行う）
+> **いま動くもの**:
+> - 字幕: `tts.done` と `bubble.update` から `hud.caption` を作り、Redis に送り、`/` に表示する
+> - 吹き出し: 挙手と状態遷移はキャラ別、発話テロップは全キャラ共用。OBS のブラウザソース 8 個で出す
+> - キャラの状態: `character.status.update` を `/status` のカードに出す
+> - 不調の知らせ: `system.degraded` を `/status` の赤い帯に出す（[確かめ方](#劣化の赤い帯を確かめるstatus)）。声の不調は、当たるキャラの[吹き出し](#声の不調の吹き出しbubblestatus)にも出す
+> - 運用: `/health` で状態を返す。Redis が落ちてもつなぎ直し、古いイベントは画面に流さない
 
 ### HUD エンドポイント
 
@@ -51,7 +48,8 @@ L2 が LLM・TTS・OBS などの失敗を数えて送る `system.degraded` は�
 pnpm install
 
 # 環境変数
-cp .env.example .env
+cp .env.example .env              # 本番の値（aibyss:events）
+cp .env.dev.example .env.dev      # 開発で上書きする差分（aibyss:events-dev）
 ```
 
 **新しい版は 7 日待つ**: `pnpm-workspace.yaml` の `minimumReleaseAge` で、公開から 7 日たっていない版は入れない（乗っ取られた版は、多くが数日のうちに取り下げられるため）。急ぎで要るときは、同じファイルの `minimumReleaseAgeExclude` に `名前@版` を理由のコメントつきで足し、7 日たったら外す。
@@ -59,12 +57,14 @@ cp .env.example .env
 ### 起動
 
 ```powershell
-# 本番 (aibyss:events ストリーム)
-pnpm dev
-
-# 開発 (aibyss:events-dev ストリーム、L2 dev / C2 dev と同じ)
+# 開発 (.env の上に .env.dev を重ねる。aibyss:events-dev、L2 dev / C2 dev と同じ)
 .\scripts\run_dev.ps1
+
+# 本番 (.env を読む。aibyss:events)
+.\scripts\run_prod.ps1
 ```
+
+`pnpm dev` を直接流すと、読むのは `.env` だけで、起動前の確かめもない。`.env.example` のままなら本番のストリームを読む。ふだんは上の 2 つのスクリプトを使う。
 
 **run スクリプトが止まる条件**: `scripts/run_dev.ps1` と `scripts/run_prod.ps1` は `pnpm dev` の前に設定を確かめ、次のときは起動せず exit 1 で止まる。理由は窓に出る。
 `REDIS_STREAM_KEY` はファイルを読んだ後の最終値で判定する（`run_dev.ps1` は `.env.dev` > `.env` > シェルに残った値、`run_prod.ps1` は `.env` > シェルに残った値）。
@@ -80,11 +80,14 @@ pnpm dev
 
 ## 動作確認
 
-```bash
+開発のストリームで確かめる。先に `.\scripts\run_dev.ps1` で V2 を起動しておく。
+
+```powershell
 # ブラウザで HUD を開く
 start http://127.0.0.1:3200
 
 # L2 エミッタでイベントを流す（aibyss-lab-lounge リポジトリで）
+$env:REDIS_STREAM_KEY = "aibyss:events-dev"   # この窓だけ開発のストリームへ送る（.env より優先）
 uv run python -m lab_lounge.emitter "テスト字幕"
 ```
 
@@ -218,13 +221,15 @@ L2 が real LLM + real TTS で動作している状態では、
 
 ### 確認手順
 
-1. Redis / C2 / V2 / VOICEVOX を起動する（順番は `aibyss-workspace/docs/plan/real-e2e.md` 参照）
+1. Redis / VOICEVOX / C2 / V2 を開発の設定で起動する（`aibyss-workspace` の `.\scripts\aibyss.ps1 start` でまとめて起動できる）
 2. ブラウザで http://127.0.0.1:3200 を開いておく
 3. L2 エミッタを実行する
 
 ```powershell
-# audio-file path（推奨：再現性高い）
+# 録音ファイルで（推奨。何度でも同じ声で試せる）。最初の 1 回だけ、VOICEVOX で声のファイルを作る
 cd aibyss-lab-lounge
+uv run python scripts/generate_smoke_wav.py --output samples/test_q.wav
+$env:REDIS_STREAM_KEY = "aibyss:events-dev"   # この窓だけ開発のストリームへ送る
 $SID = "hud-$(Get-Date -Format 'HHmmss')"
 uv run python -m lab_lounge.emitter --audio-file samples/test_q.wav --stream-id $SID
 
@@ -236,7 +241,7 @@ uv run python -m lab_lounge.run_once --stream-id $SID
 5. C2 で `hud.caption` が保存されたことを確認する
 
 ```powershell
-(Invoke-RestMethod "http://127.0.0.1:8100/timeline?stream_id=$SID").events |
+(Invoke-RestMethod "http://127.0.0.1:8101/timeline?stream_id=$SID").events |
   Where-Object { $_.type -eq "hud.caption" } | ConvertTo-Json -Depth 4
 ```
 
@@ -304,6 +309,8 @@ flowchart TD
 
 ## 環境変数一覧
 
+「既定値」は、書かなかったときの値。`.env.example` は本番の値で、開発で変える分は `.env.dev`（雛形は `.env.dev.example`）に書く。
+
 | 変数 | 既定値 | 説明 |
 |------|--------|------|
 | `REDIS_URL` | `redis://127.0.0.1:6379` | Redis 接続 URL。**未設定時はローカル既定値を自動使用**（`.env` 不要）。空文字列にすると Consumer 無効（`/health` は `disabled`） |
@@ -315,8 +322,8 @@ flowchart TD
 
 ## Step 6 スモークテスト — V2 の役割と成功判定
 
-> **前提**: `.env.example` を `.env` にコピー済みであること（既定値のまま動作するため編集不要）。  
-> Redis・C2 起動済み。`pnpm dev` で V2 を起動してから L2 エミッタを実行すること。
+> **前提**: `.env.dev.example` を `.env.dev` にコピー済みであること。  
+> Redis と開発の C2（8101）が起動済み。`.\scripts\run_dev.ps1` で V2 を起動してから L2 エミッタを実行する（エミッタを流す窓では `$env:REDIS_STREAM_KEY = "aibyss:events-dev"` を先に設定する）。
 
 ### V2 成功ログ
 
@@ -338,14 +345,15 @@ flowchart TD
 1. `http://127.0.0.1:3200` を開く（字幕エリアが白枠＝待機中）
 2. L2 エミッタを実行する
 3. 字幕エリアに `llm.final.payload.text`（LLM ダミー応答テキスト）が数秒表示されれば **E 条件クリア**
-4. 右上のイベントログ欄に `hud.caption` が 1 件追記されれば **V2 → C2 連携クリア**
+4. 右上のイベントログ欄に `hud.caption` が追記されれば、V2 が字幕を作れている
 
 ### C2 タイムラインで V2 分の保存を確認
 
 ```powershell
 $sid = "L2 エミッタの stream_id"
-Invoke-RestMethod "http://127.0.0.1:8100/timeline?stream_id=$sid" | ConvertTo-Json -Depth 5
-# total: 4 かつ 4件目 type="hud.caption" source="nautilus-v2" であることを確認
+Invoke-RestMethod "http://127.0.0.1:8101/timeline?stream_id=$sid" | ConvertTo-Json -Depth 5
+# type="hud.caption" source="nautilus-v2" で、links に tts.done の event_id を持つ 1 件があることを確認
+# (吹き出し bubble.update の字幕も hud.caption になるので、件数はこれより多い)
 ```
 
 ---

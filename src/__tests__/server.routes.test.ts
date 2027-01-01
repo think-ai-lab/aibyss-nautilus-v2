@@ -8,6 +8,7 @@
  * - 8 valid bubble routes (= /bubble/raisehand/{mimi,chisame,sakura},
  *   /bubble/status/{mimi,chisame,sakura,octamaid}, /bubble/content) → 200
  * - 旧 /bubble / /bubble.html → 404 (= Phase 0.5-H で物理削除済)
+ * - 旧 /sse → 404 (= Phase 0.5-L で物理削除済)
  * - 不正 URL (= 除外キャラ raisehand / 未知 usage / missing character 等) → 404
  * - /health の状態ごとの応答 (= Redis 未接続、REDIS_URL が空、判定の全分岐)
  * - /health の ws_clients の数え方 (= loopback と LAN の別、OPEN だけを数える)
@@ -169,6 +170,14 @@ describe("server bubble routes (Phase 0.5-H)", () => {
 
   it("旧 /bubble.html → 404 (= Phase 0.5-H で物理削除済)", async () => {
     const res = await fetch(`${baseUrl}/bubble.html`);
+    expect(res.status).toBe(404);
+  });
+
+  // WHY: SSE は、1 つの接続元から同時に 6 本までしか繋げない (= Chromium の HTTP 接続の上限)。/sse が戻ると、
+  //      8 つある bubble の一部が、OBS でだけ黙って表示されなくなる。
+  it("旧 /sse → 404 (= Phase 0.5-L で WebSocket の /ws へ移し、物理削除済)", async () => {
+    // 戻った /sse は、応答を閉じずに待たせ続けることがある。1 秒で見切って、テストを失敗にする。
+    const res = await fetch(`${baseUrl}/sse`, { signal: AbortSignal.timeout(1000) });
     expect(res.status).toBe(404);
   });
 

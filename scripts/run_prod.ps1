@@ -20,7 +20,7 @@
 #   - Redis が起動中 (aibyss-workspace で docker compose up -d redis)
 #   - .env が存在する (cp .env.example .env)
 #   - .env で REDIS_STREAM_KEY=aibyss:events になっていること
-#     (.env.example のデフォルト値は dev 用のため、本番では書き換えが必要)
+#     (.env.example は本番の値。dev の値は .env.dev に書く)
 #
 # 使い方: PowerShell から実行
 #   .\scripts\run_prod.ps1
